@@ -551,7 +551,7 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) (deliver bool
 			need++
 		}
 	}
-	room, evicted := r.makeRoomLocked(need, time.Now())
+	room, evicted := r.makeRoomLocked(need, added, time.Now())
 	r.mu.Unlock()
 	locked = false
 	if len(added) == 0 && len(evicted) == 0 {
@@ -594,16 +594,16 @@ func (r *nodeRoutingRuntime) ruleMatchesLocked(client netip.Addr, host string) b
 // commands that drop the evicted ones. A full table must not let new addresses
 // past their rule, and one client's flood of names must not push out the
 // others: the clients with the most addresses are cut down to an equal number
-// and lose those that end soonest.
+// and lose those that end soonest. The addresses in renewed stay.
 // Call with nftMu and r.mu held.
-func (r *nodeRoutingRuntime) makeRoomLocked(need int, now time.Time) (string, map[routingDNSAnswer]time.Time) {
+func (r *nodeRoutingRuntime) makeRoomLocked(need int, renewed map[routingDNSAnswer]time.Time, now time.Time) (string, map[routingDNSAnswer]time.Time) {
 	if len(r.answers)+need <= routeAnswersMax {
 		return "", nil
 	}
 	for item, until := range r.answers {
 		// The kernel counts from when nft ran, up to nftDNSTimeout later: an address
 		// forgotten while it is still there would be added without a renewal.
-		if !until.Add(nftDNSTimeout).After(now) {
+		if _, keep := renewed[item]; !keep && !until.Add(nftDNSTimeout).After(now) {
 			delete(r.answers, item)
 		}
 	}
@@ -612,13 +612,17 @@ func (r *nodeRoutingRuntime) makeRoomLocked(need int, now time.Time) (string, ma
 		return "", nil
 	}
 	held := make(map[netip.Addr][]routingDNSAnswer)
+	total := 0
 	for item := range r.answers {
-		held[item.client] = append(held[item.client], item)
+		if _, keep := renewed[item]; !keep {
+			held[item.client] = append(held[item.client], item)
+			total++
+		}
 	}
 	// Some extra, so that a full table is not sorted for every reply.
-	want := min(len(r.answers), max(over, 256))
+	want := min(total, max(over, 256))
 	// The most addresses a client may keep so that want places are freed.
-	level := sort.Search(len(r.answers)+1, func(level int) bool {
+	level := sort.Search(total+1, func(level int) bool {
 		freed := 0
 		for _, items := range held {
 			freed += max(0, len(items)-level)
@@ -626,14 +630,17 @@ func (r *nodeRoutingRuntime) makeRoomLocked(need int, now time.Time) (string, ma
 		return freed < want
 	}) - 1
 	items := make([]routingDNSAnswer, 0, want)
+	var last []routingDNSAnswer // One more of each client; not all of them have to go.
 	for _, own := range held {
-		cut := min(len(own)-level, want-len(items))
-		if cut <= 0 {
+		if len(own) <= level {
 			continue
 		}
 		slices.SortFunc(own, func(a, b routingDNSAnswer) int { return r.answers[a].Compare(r.answers[b]) })
+		cut := len(own) - level - 1
 		items = append(items, own[:cut]...)
+		last = append(last, own[cut])
 	}
+	items = append(items, last[:min(len(last), want-len(items))]...)
 	var batch strings.Builder
 	evicted := make(map[routingDNSAnswer]time.Time, len(items))
 	for _, item := range items {

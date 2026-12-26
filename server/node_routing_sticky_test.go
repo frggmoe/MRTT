@@ -91,7 +91,7 @@ func TestFullAnswerTableMakesRoom(t *testing.T) {
 		address := netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)})
 		r.answers[routingDNSAnswer{flooder, address, set}] = now.Add(time.Minute + time.Duration(i)*time.Second)
 	}
-	room, evicted := r.makeRoomLocked(1, now)
+	room, evicted := r.makeRoomLocked(1, nil, now)
 	batch, added := r.dnsBatchLocked(client, "example.com", stickyTestAnswer(60), now)
 	if len(added) != 1 || !strings.Contains(batch, "203.0.113.9") {
 		t.Fatalf("the full table did not take a new address: %q", batch)
@@ -109,7 +109,7 @@ func TestFullAnswerTableMakesRoom(t *testing.T) {
 	for key := range r.answers {
 		r.answers[key] = now.Add(-nftDNSTimeout)
 	}
-	if room, evicted = r.makeRoomLocked(routeAnswersMax, now); room != "" || len(evicted) != 0 || len(r.answers) != 0 {
+	if room, evicted = r.makeRoomLocked(routeAnswersMax, nil, now); room != "" || len(evicted) != 0 || len(r.answers) != 0 {
 		t.Fatalf("expired addresses were evicted: %d, left %d", len(evicted), len(r.answers))
 	}
 }
@@ -124,7 +124,7 @@ func TestFullAnswerTableIsSharedEvenly(t *testing.T) {
 		address := netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)})
 		r.answers[routingDNSAnswer{client, address, "set"}] = now.Add(time.Minute + time.Duration(i)*time.Second)
 	}
-	_, evicted := r.makeRoomLocked(1, now)
+	_, evicted := r.makeRoomLocked(1, nil, now)
 	left := make(map[netip.Addr]int)
 	for item := range r.answers {
 		left[item.client]++
@@ -144,6 +144,41 @@ func TestFullAnswerTableIsSharedEvenly(t *testing.T) {
 	}
 }
 
+// One heavy client pays before the many that hold a little less, and an address
+// that is being renewed is not dropped.
+func TestFullAnswerTableCutsTheHeaviestFirst(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	r := nodeRoutingRuntime{answers: map[routingDNSAnswer]time.Time{}}
+	flooder := netip.MustParseAddr("10.66.80.1")
+	add := func(client netip.Addr, count int) {
+		for i := range count {
+			address := netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)})
+			r.answers[routingDNSAnswer{client, address, "set"}] = now.Add(time.Minute + time.Duration(i)*time.Second)
+		}
+	}
+	add(flooder, 309)
+	for i := range 297 {
+		add(netip.AddrFrom4([4]byte{10, 66, byte(i >> 8), byte(i)}), 54)
+	}
+	first := routingDNSAnswer{flooder, netip.MustParseAddr("198.51.0.0"), "set"}
+	_, evicted := r.makeRoomLocked(routeAnswersMax-len(r.answers)+1, map[routingDNSAnswer]time.Time{first: now}, now)
+	left := make(map[netip.Addr]int)
+	for item := range r.answers {
+		left[item.client]++
+	}
+	if _, ok := evicted[first]; ok {
+		t.Fatal("an address being renewed was dropped")
+	}
+	if len(evicted) != 256 || left[flooder] > 55 {
+		t.Fatalf("evicted %d, the heaviest client keeps %d", len(evicted), left[flooder])
+	}
+	for client, count := range left {
+		if count < 53 {
+			t.Fatalf("%s keeps only %d addresses", client, count)
+		}
+	}
+}
+
 // The kernel may hold an address a little longer than the table here.
 func TestJustExpiredAnswerIsStillRenewed(t *testing.T) {
 	settings, client, _ := stickyTestSettings()
@@ -156,7 +191,7 @@ func TestJustExpiredAnswerIsStillRenewed(t *testing.T) {
 			{client, netip.MustParseAddr("203.0.113.10"), key.set}: now.Add(-time.Hour),
 		},
 	}
-	if r.makeRoomLocked(routeAnswersMax-1, now); len(r.answers) != 1 {
+	if r.makeRoomLocked(routeAnswersMax-1, nil, now); len(r.answers) != 1 {
 		t.Fatalf("%d addresses left instead of one", len(r.answers))
 	}
 	if batch, _ := r.dnsBatchLocked(client, "example.com", stickyTestAnswer(60), now); !strings.Contains(batch, "delete element") {
@@ -185,7 +220,7 @@ func TestNodeRoutesLoadInKernel(t *testing.T) {
 		run += "load <<'EOF'\n" + batch + "EOF\n"
 	}
 	run += "nft list table ip " + nodeRoutingTable + "\n"
-	room, _ := r.makeRoomLocked(routeAnswersMax, now)
+	room, _ := r.makeRoomLocked(routeAnswersMax, nil, now)
 	run += "echo ROOM\nload <<'EOF'\n" + room + "EOF\nnft list table ip " + nodeRoutingTable + "\n"
 	out, err := exec.Command("sudo", "-n", "unshare", "-n", "bash", "-c", run).CombinedOutput()
 	if err != nil {

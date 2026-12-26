@@ -528,7 +528,13 @@ func (p *panel) install(ctx context.Context, id string, item *job) error {
 	if !stagingPattern.MatchString(staging) {
 		return failure(502, "command_failed", "Не удалось создать защищённый каталог на сервере")
 	}
-	defer run(context.WithoutCancel(ctx), sh, "rm -rf -- "+staging, nil)
+	// Only what was uploaded: after a cancel the installer may still be restoring
+	// the previous version from its own directory in there, and removes that itself.
+	uploaded := ""
+	for _, file := range files {
+		uploaded += " " + staging + "/" + file.name
+	}
+	defer run(context.WithoutCancel(ctx), sh, "rm -f --"+uploaded+"; rmdir -- "+staging+" 2>/dev/null || true", nil)
 	for _, file := range files {
 		if err := uploadFile(ctx, sh, staging+"/"+file.name, "600", file.data); err != nil {
 			return err
