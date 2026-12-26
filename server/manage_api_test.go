@@ -71,6 +71,77 @@ func TestManageGroupsGiveTheirRuleToConfigs(t *testing.T) {
 	}
 }
 
+// A SOCKS5 that accepts and stays silent must not stop the clients' logins.
+func TestHungSOCKS5DoesNotHoldTheDatabase(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	oldDB, oldDBFile := db, dbFile
+	t.Cleanup(func() { db, dbFile = oldDB, oldDBFile; setAdminAPIToken("") })
+	dbFile = filepath.Join(t.TempDir(), "passwords.json")
+	db = &Database{Passwords: map[string]*PasswordEntry{}, Devices: map[string]*ClientDevice{}, LocalProxy: &localProxyState{
+		Profiles: []localProxyProfile{{ID: "hung", Name: "hung", Port: ln.Addr().(*net.TCPAddr).Port}}}}
+	setAdminAPIToken("manage-token")
+	mux := http.NewServeMux()
+	registerAdminAPIRoutes(mux)
+	code := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/admin/local-proxy/activate", strings.NewReader(`{"id":"hung"}`))
+		req.Header.Set("Authorization", "Bearer manage-token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		code <- rec.Code
+	}()
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dbMutex.TryLock() {
+		t.Error("the SOCKS5 check holds the database")
+	} else {
+		dbMutex.Unlock()
+	}
+	conn.Close()
+	if got := <-code; got != http.StatusInternalServerError {
+		t.Fatalf("a silent SOCKS5 was accepted: %d", got)
+	}
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if db.LocalProxy.ActiveProfileID != "" || len(db.LocalProxy.Profiles) != 1 {
+		t.Fatalf("the refused profile stayed active: %+v", db.LocalProxy)
+	}
+}
+
+// Datagrams of any size come whole, and closing the socket ends the reader.
+func TestReadDatagrams(t *testing.T) {
+	relay, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	conn, err := net.Dial("udp4", relay.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes, done := make(chan int, 4), make(chan struct{})
+	go func() {
+		readDatagrams(conn, func(packet []byte) { sizes <- len(packet) })
+		close(done)
+	}()
+	for _, size := range []int{1, 1400, 60000} {
+		if _, err := relay.WriteTo(make([]byte, size), conn.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-sizes; got != size {
+			t.Fatalf("got %d bytes of %d", got, size)
+		}
+	}
+	conn.Close()
+	<-done
+}
+
 // The SOCKS5 client: login, CONNECT and UDP ASSOCIATE with the relay's header.
 func TestLocalProxySOCKS5Client(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

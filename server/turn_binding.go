@@ -298,8 +298,10 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return err
 		}
 		order := cooldowns.order(grant.Provider, grant.accountList(), request.CallSlot, time.Now())
+		several := len(order) > 1
 		var refusal error
-		for waitUntil := time.Now().Add(leaseWait); ; {
+		var waitUntil time.Time
+		for {
 			var busy []string
 			for i, id := range order {
 				err = issue(id, i == len(order)-1)
@@ -315,19 +317,26 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					continue
 				}
 				refusal = err
-				if len(order) > 1 {
+				if several {
 					cooldowns.note(grant.Provider+":"+id, true, time.Now())
 					fmt.Fprintf(os.Stderr, "%s account %s issued no TURN: %v\n", strings.ToUpper(grant.Provider), id, err)
 				}
 			}
 			// The accounts left are taken by other requests: wait for a place.
-			if err == nil || len(busy) == 0 || r.Context().Err() != nil || time.Now().After(waitUntil) {
+			if err == nil || len(busy) == 0 {
 				break
+			}
+			// Counted from here: another account may have taken long to refuse.
+			if waitUntil.IsZero() {
+				waitUntil = time.Now().Add(leaseWait)
 			}
 			order = busy
 			select {
 			case <-r.Context().Done():
 			case <-time.After(50 * time.Millisecond):
+			}
+			if r.Context().Err() != nil || time.Now().After(waitUntil) {
+				break
 			}
 		}
 		if errors.Is(err, errAccountBusy) && refusal == nil {

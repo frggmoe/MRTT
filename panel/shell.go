@@ -212,7 +212,7 @@ func (localShell) start(script string) (*process, error) {
 	}
 	return &process{stdin: stdin, stdout: stdout, stderr: stderr, kill: kill, wait: func() error {
 		// Until Wait collects the command its number stays taken, so kill cannot hit another one.
-		for unix.Waitid(unix.P_PID, cmd.Process.Pid, nil, unix.WEXITED|unix.WNOWAIT, nil) == unix.EINTR {
+		for unix.Waitid(unix.P_PID, cmd.Process.Pid, new(unix.Siginfo), unix.WEXITED|unix.WNOWAIT, nil) == unix.EINTR {
 		}
 		mu.Lock()
 		ended = true

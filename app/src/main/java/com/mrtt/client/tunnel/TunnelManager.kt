@@ -2049,9 +2049,6 @@ object TunnelManager {
         val mode = requestMode.lowercase()
 
         try {
-            if (mode == "manual") {
-                VkWebViewCookies.clearCaptchaCookies()
-            }
             val token = when (mode) {
                 "auto" -> solveSingleAutoWebViewCaptcha(redirectUri, sessionToken)
                 "manual" -> {

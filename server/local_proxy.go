@@ -42,6 +42,7 @@ var localProxyBypass = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127
 	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"}
 
 type localProxy struct {
+	change         sync.Mutex // One apply at a time; the SOCKS5 check runs without mu.
 	mu             sync.Mutex
 	profile        *localProxyProfile
 	err            string
@@ -73,6 +74,16 @@ func (p *localProxy) current() (*localProxyProfile, context.Context) {
 
 // apply switches the clients' traffic to the profile, or back to the direct exit when it is nil.
 func (p *localProxy) apply(profile *localProxyProfile) error {
+	p.change.Lock()
+	defer p.change.Unlock()
+	if profile != nil && !noNAT {
+		if err := checkSOCKS5(profile); err != nil {
+			p.mu.Lock()
+			p.err = err.Error()
+			p.mu.Unlock()
+			return err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if profile == nil {
@@ -85,21 +96,6 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 	}
 	if noNAT {
 		return errLocalProxyUnsupported
-	}
-	control, err := socksDial(profile)
-	if err != nil {
-		p.err = fmt.Sprintf("SOCKS5: не удалось подключиться или пройти авторизацию: %v", err)
-		return errors.New(p.err)
-	}
-	relay, err := socksRequest(control, 3, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
-	control.Close()
-	if err != nil {
-		p.err = fmt.Sprintf("SOCKS5: UDP ASSOCIATE: %v", err)
-		return errors.New(p.err)
-	}
-	if _, port, err := net.SplitHostPort(relay); err != nil || port == "0" {
-		p.err = "SOCKS5: не выдан UDP-порт"
-		return errors.New(p.err)
 	}
 	if !p.started {
 		if err := p.listen(); err != nil {
@@ -121,6 +117,22 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 	p.profile = &copy
 	p.err = ""
 	log.Printf("[LPROXY] Трафик клиентов идёт через SOCKS5 127.0.0.1:%d (%s)", profile.Port, profile.Name)
+	return nil
+}
+
+func checkSOCKS5(profile *localProxyProfile) error {
+	control, err := socksDial(profile)
+	if err != nil {
+		return fmt.Errorf("SOCKS5: не удалось подключиться или пройти авторизацию: %w", err)
+	}
+	relay, err := socksRequest(control, 3, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
+	control.Close()
+	if err != nil {
+		return fmt.Errorf("SOCKS5: UDP ASSOCIATE: %w", err)
+	}
+	if _, port, err := net.SplitHostPort(relay); err != nil || port == "0" {
+		return errors.New("SOCKS5: не выдан UDP-порт")
+	}
 	return nil
 }
 
@@ -457,29 +469,19 @@ func (p *localProxy) runUDPFlow(ctx context.Context, key string, flow *udpFlow, 
 	}
 	relayDone := make(chan struct{}, 2)
 	go func() { // packets of the client that the kernel hands straight to the connected socket
-		buf := make([]byte, 65535)
-		for {
-			n, err := reply.Read(buf)
-			if err != nil {
-				return
-			}
+		readDatagrams(reply, func(packet []byte) {
 			touch()
-			send(buf[:n])
-		}
+			send(packet)
+		})
 	}()
 	go func() { // answers from the proxy back to the client
 		defer func() { relayDone <- struct{}{} }()
-		buf := make([]byte, 65535)
-		for {
-			n, err := upstream.Read(buf)
-			if err != nil {
-				return
-			}
-			if payload, ok := socksUDPPayload(buf[:n]); ok {
+		readDatagrams(upstream, func(packet []byte) {
+			if payload, ok := socksUDPPayload(packet); ok {
 				touch()
 				reply.Write(payload)
 			}
-		}
+		})
 	}()
 	go func() { // the proxy closing the control connection ends the association
 		io.Copy(io.Discard, control)
@@ -499,6 +501,45 @@ func (p *localProxy) runUDPFlow(ctx context.Context, key string, flow *udpFlow, 
 		case <-ctx.Done():
 			return
 		case <-relayDone:
+			return
+		}
+	}
+}
+
+var datagramBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
+
+// readDatagrams hands every datagram of the socket to use until the socket
+// fails or closes. A buffer is taken only for a datagram that has arrived:
+// thousands of idle flows must not hold 64 KiB each.
+func readDatagrams(conn net.Conn, use func([]byte)) {
+	socket, ok := conn.(syscall.Conn)
+	if !ok {
+		return
+	}
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		return
+	}
+	for {
+		var readErr error
+		err := raw.Read(func(fd uintptr) bool {
+			buf := datagramBuffers.Get().(*[65535]byte)
+			defer datagramBuffers.Put(buf)
+			n := 0
+			for {
+				if n, readErr = unix.Read(int(fd), buf[:]); readErr != unix.EINTR {
+					break
+				}
+			}
+			if readErr == unix.EAGAIN {
+				return false
+			}
+			if readErr == nil {
+				use(buf[:n])
+			}
+			return true
+		})
+		if err != nil || readErr != nil {
 			return
 		}
 	}

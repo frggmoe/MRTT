@@ -167,7 +167,7 @@ object AppDnsResolver {
 
         client.newCall(requestBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) return null
-            val data = response.body?.bytes() ?: return null
+            val data = response.body?.dnsReply() ?: return null
             return parseDnsARecords(data, data.size, txId)
         }
     }

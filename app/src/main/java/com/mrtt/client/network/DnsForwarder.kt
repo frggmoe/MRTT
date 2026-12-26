@@ -4,6 +4,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
 import java.io.DataInputStream
 import java.io.IOException
 import java.net.DatagramPacket
@@ -114,10 +115,13 @@ internal object DnsForwarder {
             .post(query.toRequestBody(messageType)).build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-            val body = response.body ?: throw IOException("Пустой ответ DNS")
-            // Длину сервер может и не назвать, поэтому считается прочитанное.
-            if (body.source().request(65_536)) throw IOException("Слишком большой ответ DNS")
-            return body.bytes()
+            return response.body?.dnsReply() ?: throw IOException("Пустой ответ DNS")
         }
     }
+}
+
+/** Ответ DoH целиком. Длину сервер может и не назвать, поэтому считается прочитанное. */
+internal fun ResponseBody.dnsReply(): ByteArray {
+    if (source().request(65_536)) throw IOException("Слишком большой ответ DNS")
+    return bytes()
 }

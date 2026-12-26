@@ -193,7 +193,7 @@ object GoDnsProbe {
 
             client.newCall(requestBuilder.build()).execute().use { response ->
                 if (!response.isSuccessful) return false
-                val data = response.body?.bytes() ?: return false
+                val data = response.body?.dnsReply() ?: return false
                 validateDnsResponse(data, txId)
             }
         } catch (_: SocketTimeoutException) {

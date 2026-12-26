@@ -106,6 +106,19 @@ func sanitizeHashCheckMessage(message string) string {
 	return message
 }
 
+// stdinLogName is what the log shows of a command, "" for the frequent ones.
+// Arguments never get there: they carry TURN logins and captcha tokens.
+func stdinLogName(line string) string {
+	name, _, _ := strings.Cut(line, "|")
+	if name == "HTTP_PING" || name == "DNS_ANSWER" || strings.Contains(line, "error:tunnel stopped") {
+		return ""
+	}
+	if len(name) > 32 {
+		return "неизвестная команда"
+	}
+	return name
+}
+
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 
@@ -137,11 +150,16 @@ func main() {
 	// STDIN для PAUSE/RESUME/STOP и CAPTCHA_RESULT
 	go func() {
 		scanner := bufio.NewScanner(os.Stdin)
+		scanner.Buffer(nil, 1<<20)
+		defer func() {
+			if err := scanner.Err(); err != nil {
+				log.Printf("[STDIN] Команды больше не принимаются: %v", err)
+			}
+		}()
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
-			if !strings.Contains(line, "error:tunnel stopped") && !strings.HasPrefix(line, "HTTP_PING|") &&
-				!strings.HasPrefix(line, "DNS_ANSWER|") {
-				log.Printf("[STDIN] %s", line)
+			if name := stdinLogName(line); name != "" {
+				log.Printf("[STDIN] %s", name)
 			}
 			switch {
 			case strings.HasPrefix(line, "HTTP_PING|"):

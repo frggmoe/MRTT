@@ -303,11 +303,14 @@ func main() {
 		log.Printf("[DB] Удалено истёкших паролей при старте: %d", removed)
 	}
 	if !noNAT {
+		localProxyChange.Lock()
 		dbMutex.Lock()
-		if err := localProxyRuntime.apply(db.LocalProxy.active()); err != nil {
+		profile := db.LocalProxy.active()
+		dbMutex.Unlock()
+		if err := localProxyRuntime.apply(profile); err != nil {
 			log.Printf("[LPROXY] %v", err)
 		}
-		dbMutex.Unlock()
+		localProxyChange.Unlock()
 	}
 	if *desired != "" {
 		if err := desiredState.reload(); err != nil {
@@ -415,7 +418,7 @@ func main() {
 				}
 				server := &http.Server{
 					Addr:              *adminListen,
-					Handler:           http.MaxBytesHandler(mux, 64<<10),
+					Handler:           http.MaxBytesHandler(mux, maxAdminBody),
 					ReadHeaderTimeout: 5 * time.Second,
 					ReadTimeout:       10 * time.Second,
 					WriteTimeout:      35 * time.Second,

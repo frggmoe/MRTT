@@ -117,8 +117,15 @@ object BypassRoutes {
         if (whole.size <= MAX_ALLOWED_PREFIXES) return RoutePlan(whole, emptyList(), kept, holes.size, false)
         if (native) {
             val all = collapse(holes)
-            if (all.size <= MAX_NATIVE_EXCLUDES) return RoutePlan(listOf(Ipv4Cidr.ALL), all, kept, holes.size, false)
-            return RoutePlan(listOf(Ipv4Cidr.ALL), (collapse(own) + wide).distinct().take(MAX_NATIVE_EXCLUDES), kept, MAX_NATIVE_EXCLUDES, true)
+            if (all.size <= MAX_NATIVE_EXCLUDES) return RoutePlan(listOf(Ipv4Cidr.ALL), inOrderOf(holes, all), kept, holes.size, false)
+            // Список обрезается с конца: сначала вписанное руками, потом GeoSite, потом GeoIP.
+            var fits = MAX_NATIVE_EXCLUDES
+            var tooMany = holes.size
+            while (tooMany - fits > 1) {
+                val mid = (fits + tooMany) / 2
+                if (collapse(holes.take(mid)).size <= MAX_NATIVE_EXCLUDES) fits = mid else tooMany = mid
+            }
+            return RoutePlan(listOf(Ipv4Cidr.ALL), inOrderOf(holes, collapse(holes.take(fits))), kept, fits, true)
         }
         var lo = 0
         var hi = holes.size
@@ -529,6 +536,20 @@ object BypassRoutes {
     }
 
     /** Те же адреса наименьшим числом сетей. */
+    /**
+     * Сети [collapsed] (по возрастанию адресов) в порядке правил [holes]: если Android откажет
+     * и список придётся урезать, первыми останутся вписанные руками.
+     */
+    private fun inOrderOf(holes: List<Ipv4Cidr>, collapsed: List<Ipv4Cidr>): List<Ipv4Cidr> {
+        val ordered = LinkedHashSet<Ipv4Cidr>(collapsed.size * 2)
+        for (hole in holes) {
+            val found = collapsed.binarySearchBy(hole.network) { it.network }
+            collapsed.getOrNull(if (found >= 0) found else -found - 2)?.takeIf { it.contains(hole) }?.let(ordered::add)
+        }
+        ordered += collapsed
+        return ordered.toList()
+    }
+
     private fun collapse(cidrs: Collection<Ipv4Cidr>): List<Ipv4Cidr> =
         mergedRanges(cidrs).flatMap { (start, end) -> rangeToCidrs(start, end) }
 

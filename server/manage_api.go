@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -102,7 +103,10 @@ func newManageID() string {
 	return hex.EncodeToString(b)
 }
 
-// adminJSON checks the method and token and reads a JSON body (at most 256 KiB) into v.
+// maxAdminBody fits a routing rule with long lists of domains and networks.
+const maxAdminBody = 256 << 10
+
+// adminJSON checks the method and token and reads a JSON body (at most maxAdminBody) into v.
 func adminJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	setAdminCORSHeaders(w, "GET, POST")
 	if r.Method == http.MethodOptions {
@@ -120,8 +124,8 @@ func adminJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return false
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 256<<10+1))
-	if err != nil || len(body) > 256<<10 || json.Unmarshal(body, v) != nil {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxAdminBody+1))
+	if err != nil || len(body) > maxAdminBody || json.Unmarshal(body, v) != nil {
 		writeAdminError(w, http.StatusBadRequest, "ожидается JSON")
 		return false
 	}
@@ -387,27 +391,56 @@ func cloneProxyState() *localProxyState {
 	return &copy
 }
 
-func commitProxyChangeLocked(w http.ResponseWriter, state *localProxyState) bool {
-	previous := db
-	next := *db
-	next.LocalProxy = state
-	if err := saveDatabase(&next); err != nil {
+// localProxyChange keeps changes of the SOCKS5 profiles in order. The check of a
+// SOCKS5 may take seconds and must not hold dbMutex: every client's login needs it.
+var localProxyChange sync.Mutex
+
+// changeLocalProxy saves the edited profiles and switches the traffic if the
+// active one changed; the saved profiles are put back if that fails. edit
+// returns the text of a refusal with its status.
+func changeLocalProxy(w http.ResponseWriter, edit func(*localProxyState) (int, string)) bool {
+	localProxyChange.Lock()
+	defer localProxyChange.Unlock()
+	dbMutex.Lock()
+	previous, state := db.LocalProxy, cloneProxyState()
+	if status, message := edit(state); message != "" {
+		dbMutex.Unlock()
+		writeAdminError(w, status, message)
+		return false
+	}
+	saved := saveLocalProxyLocked(state)
+	dbMutex.Unlock()
+	if saved != nil {
 		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
 		return false
 	}
-	old, updated := previous.LocalProxy.active(), state.active()
-	if (old == nil) != (updated == nil) || old != nil && *old != *updated {
-		if err := localProxyRuntime.apply(updated); err != nil {
-			if rollbackErr := saveDatabase(previous); rollbackErr != nil {
-				writeAdminError(w, http.StatusInternalServerError, "proxy activation and database rollback failed")
-				return false
-			}
-			writeAdminError(w, http.StatusInternalServerError, err.Error())
-			return false
-		}
+	old, updated := previous.active(), state.active()
+	if (old == nil) == (updated == nil) && (old == nil || *old == *updated) {
+		return true
+	}
+	err := localProxyRuntime.apply(updated)
+	if err == nil {
+		return true
+	}
+	dbMutex.Lock()
+	rollbackErr := saveLocalProxyLocked(previous)
+	dbMutex.Unlock()
+	if rollbackErr != nil {
+		writeAdminError(w, http.StatusInternalServerError, "proxy activation and database rollback failed")
+		return false
+	}
+	writeAdminError(w, http.StatusInternalServerError, err.Error())
+	return false
+}
+
+func saveLocalProxyLocked(state *localProxyState) error {
+	next := *db
+	next.LocalProxy = state
+	if err := saveDatabase(&next); err != nil {
+		return err
 	}
 	db = &next
-	return true
+	return nil
 }
 
 type localProxyView struct {
@@ -416,13 +449,16 @@ type localProxyView struct {
 	Error         string `json:"error,omitempty"`
 }
 
-func localProxyViewLocked() localProxyView {
+func currentLocalProxyView() localProxyView {
 	view := localProxyView{localProxyState: localProxyState{Profiles: []localProxyProfile{}}}
-	if db.LocalProxy != nil {
-		view.ActiveProfileID = db.LocalProxy.ActiveProfileID
-		view.Profiles = nonNil(db.LocalProxy.Profiles)
+	dbMutex.Lock()
+	state := db.LocalProxy // Replaced as a whole on a change, never edited.
+	dbMutex.Unlock()
+	if state != nil {
+		view.ActiveProfileID = state.ActiveProfileID
+		view.Profiles = nonNil(state.Profiles)
 	}
-	if active := db.LocalProxy.active(); active != nil {
+	if active := state.active(); active != nil {
 		if conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(active.Port)), time.Second); err == nil {
 			conn.Close()
 			view.PortListening = true
@@ -438,8 +474,6 @@ func handleAdminLocalProxy(w http.ResponseWriter, r *http.Request) {
 	if !adminJSON(w, r, &in) {
 		return
 	}
-	dbMutex.Lock()
-	defer dbMutex.Unlock()
 	if r.Method == http.MethodPost {
 		if !validName(in.Name) || in.Port < 1 || in.Port > 65535 || len(in.Username) > 255 || len(in.Password) > 255 ||
 			(in.Username == "") != (in.Password == "") {
@@ -447,32 +481,27 @@ func handleAdminLocalProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.Name = strings.TrimSpace(in.Name)
-		state := cloneProxyState()
-		profiles := state.Profiles
-		if in.ID == "" {
-			if len(profiles) >= 16 {
-				writeAdminError(w, http.StatusConflict, "не больше 16 профилей")
-				return
+		if !changeLocalProxy(w, func(state *localProxyState) (int, string) {
+			if in.ID == "" {
+				if len(state.Profiles) >= 16 {
+					return http.StatusConflict, "не больше 16 профилей"
+				}
+				in.ID = newManageID()
+				state.Profiles = append(state.Profiles, in)
+				return 0, ""
 			}
-			in.ID = newManageID()
-			state.Profiles = append(profiles, in)
-		} else {
-			found := false
-			for i := range profiles {
-				if profiles[i].ID == in.ID {
-					profiles[i], found = in, true
+			for i := range state.Profiles {
+				if state.Profiles[i].ID == in.ID {
+					state.Profiles[i] = in
+					return 0, ""
 				}
 			}
-			if !found {
-				writeAdminError(w, http.StatusNotFound, "профиль не найден")
-				return
-			}
-		}
-		if !commitProxyChangeLocked(w, state) {
+			return http.StatusNotFound, "профиль не найден"
+		}) {
 			return
 		}
 	}
-	writeAdminJSON(w, http.StatusOK, localProxyViewLocked())
+	writeAdminJSON(w, http.StatusOK, currentLocalProxyView())
 }
 
 // POST {id} — delete a profile; the active one is switched off first.
@@ -481,25 +510,16 @@ func handleAdminLocalProxyDelete(w http.ResponseWriter, r *http.Request) {
 	if !adminJSON(w, r, &in) {
 		return
 	}
-	dbMutex.Lock()
-	defer dbMutex.Unlock()
-	if db.LocalProxy != nil {
-		state := cloneProxyState()
+	if !changeLocalProxy(w, func(state *localProxyState) (int, string) {
 		if state.ActiveProfileID == in.ID {
 			state.ActiveProfileID = ""
 		}
-		kept := state.Profiles[:0]
-		for _, p := range state.Profiles {
-			if p.ID != in.ID {
-				kept = append(kept, p)
-			}
-		}
-		state.Profiles = kept
-		if !commitProxyChangeLocked(w, state) {
-			return
-		}
+		state.Profiles = slices.DeleteFunc(state.Profiles, func(p localProxyProfile) bool { return p.ID == in.ID })
+		return 0, ""
+	}) {
+		return
 	}
-	writeAdminJSON(w, http.StatusOK, localProxyViewLocked())
+	writeAdminJSON(w, http.StatusOK, currentLocalProxyView())
 }
 
 // POST {id} — send the clients' traffic through this profile; {id:""} switches the proxy off.
@@ -508,18 +528,16 @@ func handleAdminLocalProxyActivate(w http.ResponseWriter, r *http.Request) {
 	if !adminJSON(w, r, &in) {
 		return
 	}
-	dbMutex.Lock()
-	defer dbMutex.Unlock()
-	state := cloneProxyState()
-	state.ActiveProfileID = in.ID
-	if in.ID != "" && state.active() == nil {
-		writeAdminError(w, http.StatusNotFound, "профиль не найден")
+	if !changeLocalProxy(w, func(state *localProxyState) (int, string) {
+		state.ActiveProfileID = in.ID
+		if in.ID != "" && state.active() == nil {
+			return http.StatusNotFound, "профиль не найден"
+		}
+		return 0, ""
+	}) {
 		return
 	}
-	if !commitProxyChangeLocked(w, state) {
-		return
-	}
-	writeAdminJSON(w, http.StatusOK, localProxyViewLocked())
+	writeAdminJSON(w, http.StatusOK, currentLocalProxyView())
 }
 
 var errLocalProxyUnsupported = errors.New("локальный прокси недоступен: сервер запущен с --no-nat")

@@ -181,7 +181,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 		}
 		defer httpResp.Body.Close()
 
-		body, err := io.ReadAll(httpResp.Body)
+		body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxProviderReply))
 		if err != nil {
 			return nil, &vkCallsFailure{Step: step, Kind: vkCallsFailureNetwork, Err: err, HTTPStatus: httpResp.StatusCode}
 		}

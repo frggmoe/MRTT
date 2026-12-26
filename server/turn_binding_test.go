@@ -201,6 +201,7 @@ func TestLeaseWaitsForBusyAccountAfterRefusal(t *testing.T) {
 	adapter := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request map[string]string
 		if json.NewDecoder(r.Body).Decode(&request) != nil || request["account"] == "broken" {
+			time.Sleep(leaseWait + 100*time.Millisecond) // A slow refusal must not use up the wait.
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
@@ -241,7 +242,7 @@ func TestLeaseWaitsForBusyAccountAfterRefusal(t *testing.T) {
 	}
 	code := make(chan int, 1)
 	go func() { code <- call(secrets[1]) }()
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(leaseWait + 400*time.Millisecond)
 	close(release)
 	if got := <-code; got != http.StatusOK {
 		t.Fatalf("a free account was not waited for: %d", got)

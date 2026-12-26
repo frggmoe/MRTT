@@ -49,6 +49,15 @@ class BypassRoutePlanTest {
     }
 
     @Test
+    fun handWrittenRuleWithHighAddressIsNotPushedOut() {
+        val manual = ip(0xDF000001L)
+        val sites = (0L until 6000L).map { ip(0x20000000L + it * 2) }
+        val plan = BypassRoutes.planRoutes(listOf(manual) + sites, emptyList(), native = true)
+        assertTrue(plan.truncated && plan.excluded.size <= BypassRoutes.MAX_NATIVE_EXCLUDES)
+        assertEquals(manual, plan.excluded.first())
+    }
+
+    @Test
     fun tunnelDnsInsideGeoNetworkStaysInTheTunnel() {
         val dns = ip(0x4D580808)
         val network = ip(0x4D580000, 18)

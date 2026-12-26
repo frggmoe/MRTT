@@ -2,7 +2,10 @@ package com.mrtt.client
 
 import android.webkit.CookieManager
 
-/** Очистка cookies VK-капчи без затрагивания сессии входа в аккаунт. */
+/**
+ * Очистка cookies VK-капчи. Какие из них относятся ко входу, по именам не узнать, поэтому
+ * при выполненном входе в аккаунт не удаляется ничего.
+ */
 object VkWebViewCookies {
 
     private val CAPTCHA_HOSTS = listOf(
@@ -15,6 +18,7 @@ object VkWebViewCookies {
     fun clearCaptchaCookies() {
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
+        if (VkAuthWebViewManager.vkRemixSid().isNotEmpty()) return
         for (host in CAPTCHA_HOSTS) {
             val cookies = cm.getCookie(host) ?: continue
             for (part in cookies.split(";")) {

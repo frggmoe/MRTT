@@ -195,7 +195,8 @@ if [[ -f $unit_path ]]; then
         if (( !committed )); then
             revoke_warp "$staging/warp-registration.json"
             systemctl stop "$unit" || true
-            if cp -a --remove-destination -- "$backup/state/." "$dir/" &&
+            # Каталог целиком: лишний файл неудачной установки выдал бы выход за другой вид.
+            if rm -rf -- "$dir" && cp -a -- "$backup/state" "$dir" &&
                cp -a --remove-destination -- "$backup/unit" "$unit_path" &&
                systemctl daemon-reload &&
                { (( previous_enabled )) || systemctl disable "$unit"; } &&

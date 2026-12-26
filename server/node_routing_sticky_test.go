@@ -107,10 +107,60 @@ func TestFullAnswerTableMakesRoom(t *testing.T) {
 	}
 	// Expired addresses go first and cost nothing.
 	for key := range r.answers {
-		r.answers[key] = now
+		r.answers[key] = now.Add(-nftDNSTimeout)
 	}
 	if room, evicted = r.makeRoomLocked(routeAnswersMax, now); room != "" || len(evicted) != 0 || len(r.answers) != 0 {
 		t.Fatalf("expired addresses were evicted: %d, left %d", len(evicted), len(r.answers))
+	}
+}
+
+// With many equal clients nobody may lose everything.
+func TestFullAnswerTableIsSharedEvenly(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	r := nodeRoutingRuntime{answers: map[routingDNSAnswer]time.Time{}}
+	const clients = 128
+	for i := range routeAnswersMax {
+		client := netip.AddrFrom4([4]byte{10, 66, 67, byte(i % clients)})
+		address := netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)})
+		r.answers[routingDNSAnswer{client, address, "set"}] = now.Add(time.Minute + time.Duration(i)*time.Second)
+	}
+	_, evicted := r.makeRoomLocked(1, now)
+	left := make(map[netip.Addr]int)
+	for item := range r.answers {
+		left[item.client]++
+	}
+	if len(evicted) != 256 || len(left) != clients {
+		t.Fatalf("evicted %d, clients left %d", len(evicted), len(left))
+	}
+	for client, count := range left {
+		if count != routeAnswersMax/clients-256/clients {
+			t.Fatalf("%s keeps %d addresses", client, count)
+		}
+	}
+	for item, until := range evicted {
+		if until.After(now.Add(time.Minute + 256*time.Second)) {
+			t.Fatalf("%v had to stay: it ends later than others", item)
+		}
+	}
+}
+
+// The kernel may hold an address a little longer than the table here.
+func TestJustExpiredAnswerIsStillRenewed(t *testing.T) {
+	settings, client, _ := stickyTestSettings()
+	now := time.Unix(1_800_000_000, 0)
+	key := routingDNSAnswer{client, netip.MustParseAddr("203.0.113.9"), routeSet("bbbbbbbb", 1)}
+	r := nodeRoutingRuntime{
+		profiles: map[netip.Addr]nodeRoutingProfile{client: settings.RoutingProfiles[0]},
+		answers: map[routingDNSAnswer]time.Time{
+			key: now.Add(-nftDNSTimeout / 2),
+			{client, netip.MustParseAddr("203.0.113.10"), key.set}: now.Add(-time.Hour),
+		},
+	}
+	if r.makeRoomLocked(routeAnswersMax-1, now); len(r.answers) != 1 {
+		t.Fatalf("%d addresses left instead of one", len(r.answers))
+	}
+	if batch, _ := r.dnsBatchLocked(client, "example.com", stickyTestAnswer(60), now); !strings.Contains(batch, "delete element") {
+		t.Fatalf("the old timeout stays in the kernel: %q", batch)
 	}
 }
 

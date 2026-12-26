@@ -114,6 +114,9 @@ type StreamCredentialsCache struct {
 	lastErrorTime atomic.Int64
 }
 
+// maxProviderReply bounds a reply of the provider kept in memory.
+const maxProviderReply = 8 << 20
+
 const (
 	credentialLifetime = 10 * time.Minute
 	cacheSafetyMargin  = 60 * time.Second
@@ -486,7 +489,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 			}
 		}()
 
-		body, err := io.ReadAll(httpResp.Body)
+		body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxProviderReply))
 		if err != nil {
 			return nil, err
 		}

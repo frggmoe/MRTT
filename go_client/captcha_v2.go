@@ -666,7 +666,7 @@ func (s *captchaV2Session) doRaw(
 			log.Printf("[КАПЧА] v2 close body: %s", closeErr)
 		}
 	}()
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, maxProviderReply))
 }
 
 func captchaV2EncodeForm(values [][2]string) string {
