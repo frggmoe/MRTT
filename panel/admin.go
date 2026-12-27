@@ -52,7 +52,9 @@ func pinnedClient(pin string) (*http.Client, error) {
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
 			DialContext:       (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
-			// The certificate is self-signed: it is checked against the saved fingerprint.
+			// The certificate is self-signed: it is checked against the saved fingerprint. Its
+			// dates are left out on purpose: the fingerprint names this very certificate, and
+			// an expired one or a wrong clock must not cost the owner the server.
 			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true,
 				VerifyConnection: func(state tls.ConnectionState) error {
 					if len(state.PeerCertificates) == 0 {
