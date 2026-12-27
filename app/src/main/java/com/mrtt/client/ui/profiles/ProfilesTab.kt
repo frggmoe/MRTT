@@ -818,7 +818,7 @@ fun ProfilesTab(
                         }
                     }
 
-                    if (!vkTeamsCreds && profile.importedBinding == null && profile.vkHashes.isBlank()) {
+                    if (!vkTeamsCreds && com.mrtt.client.linkService(profile.serverAccess) != "teams" && profile.importedBinding == null && profile.vkHashes.isBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
@@ -1036,7 +1036,7 @@ fun ProfilesTab(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                "mrtt://… — ссылка на конфиг, mrttsub://… — подписка",
+                                "mrtt://… — ссылка на конфиг, mrttsub://… — подписка, rawline://add/… — профиль из Rawline",
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.padding(12.dp).horizontalScroll(rememberScrollState()),
                                 fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,

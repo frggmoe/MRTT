@@ -12,6 +12,11 @@ import (
 
 const maxBindingWorkers = 100
 
+// validLinkService: what a link may name as its service. "teams" needs no account of the server.
+func validLinkService(name string) bool {
+	return name == "vk" || name == "max" || name == "teams"
+}
+
 // Keep the SSH flag and the existing file so upgrades preserve link defaults.
 func manageWorkerLimits(path string, input io.Reader) (any, error) {
 	var request struct {
@@ -45,7 +50,7 @@ func manageWorkerLimits(path string, input io.Reader) (any, error) {
 		}
 		return map[string]any{"defaults": defaults}, nil
 	case "default":
-		if request.Password == "" || len(request.Password) > 256 || (request.Provider != "vk" && request.Provider != "max") {
+		if request.Password == "" || len(request.Password) > 256 || !validLinkService(request.Provider) {
 			return nil, errors.New("invalid default service")
 		}
 	default:

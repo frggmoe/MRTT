@@ -427,6 +427,8 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                                     if (exit.isNotEmpty()) setConfigExit(context, server, entry.password, exit)
                                     if (accounts.isNotEmpty()) {
                                         bindConfigAccounts(context, server, accounts, lifetime, entry.password)
+                                    }
+                                    if (accounts.isNotEmpty() || provider == "teams") {
                                         setConfigDefaultProvider(context, server, entry.password, provider)
                                         // Окно деталей строит ссылку из workerLimits; refresh() ещё не
                                         // успел их перечитать, и первая ссылка выходила без prov:max.
@@ -445,7 +447,10 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             }
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) { failure = "Не удалось сохранить привязку. Проверьте SSH и доступность сервера." }
+                    catch (e: Exception) {
+                        failure = e.message?.takeIf { it == TEAMS_NEEDS_UPDATE }
+                            ?: "Не удалось сохранить привязку. Проверьте SSH и доступность сервера."
+                    }
                     finally { saving = false }
                 }
             }
@@ -493,7 +498,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                             bindConfigAccounts(context, server, accounts, days ?: remaining, entry.password)
                         }
                         if (exit != exitState.configs[entry.password].orEmpty()) setConfigExit(context, server, entry.password, exit)
-                        if (accounts.isNotEmpty()) {
+                        if (accounts.isNotEmpty() || provider == "teams" || workerLimits.defaults[entry.password] == "teams") {
                             if (provider != workerLimits.defaults[entry.password]) setConfigDefaultProvider(context, server, entry.password, provider)
 
                         }
@@ -501,12 +506,13 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         refresh()
                     }
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) {
+                    catch (e: Exception) {
                         // Название, срок и лимит уже записаны через API: раньше это
                         // выглядело как полный отказ, а список не перечитывался.
                         failure = if (apiSaved) {
                             refresh()
-                            "Название, срок и лимит устройств сохранены, но аккаунты, выход или провайдер не применены. Проверьте SSH и сохраните ещё раз."
+                            "Название, срок и лимит устройств сохранены, но аккаунты, выход или провайдер не применены. " +
+                                (e.message?.takeIf { it == TEAMS_NEEDS_UPDATE } ?: "Проверьте SSH и сохраните ещё раз.")
                         } else "Не удалось сохранить конфиг. Проверьте SSH и доступность сервера."
                     }
                     finally { saving = false }
@@ -935,11 +941,12 @@ internal fun accessProfileLink(entry: AdminApiClient.AdminPassword, host: String
  * отпечаток сертификата API и параметры DNS-туннеля, если он установлен.
  */
 internal fun serverAccessJson(server: ManagedServer, provider: String? = null): String {
-    if (server.adminCertPin.isBlank()) return ""
+    // VK Teams не требует ничего от сервера, поэтому называется и без отпечатка.
+    if (server.adminCertPin.isBlank()) return if (provider == "teams") """{"prov":"teams"}""" else ""
     val access = org.json.JSONObject().put("pin", server.adminCertPin)
     // Порт API, если он не стандартный: по нему приложение получает TURN от сервера.
     if (server.apiPort != BINDING_PORT) access.put("bp", server.apiPort)
-    if (provider == "vk" || provider == "max") access.put("prov", provider)
+    if (provider in com.mrtt.client.LINK_SERVICES) access.put("prov", provider)
     if (server.dnsDomain.isNotBlank() && server.dnsKey.isNotBlank()) access.put("dns", server.dnsDomain).put("dk", server.dnsKey)
     return access.toString()
 }

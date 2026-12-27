@@ -80,7 +80,7 @@ internal fun rememberTransportDetails(profileId: String, endpoint: String): Tran
 }
 
 @Composable
-internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScreenState, details: TransportDetails, vkTeamsCreds: Boolean) {
+internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScreenState, details: TransportDetails, teamsByDefault: Boolean) {
     val context = LocalContext.current
     val profiles = remember(context) { ProfilesStore(context) }
     val scope = rememberCoroutineScope()
@@ -93,7 +93,8 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     val bindingResult = details.bindingResult
     val bindings = bindingResult?.getOrNull()
     val provider = state.preferredProvider ?: bindings?.selected ?: "vk"
-    val savedServerSelected = bindings?.serverSelected == true
+    val savedServerSelected = bindings?.serverSelected == true && state.ownMethod == null
+    val vkTeamsCreds = state.ownMethod?.let { it == "teams" } ?: teamsByDefault
     var pendingSource by remember(profileId, endpoint) { mutableStateOf<Boolean?>(null) }
     var savingSource by remember(profileId, endpoint) { mutableStateOf(false) }
     val serverSelected = pendingSource ?: savedServerSelected
@@ -222,7 +223,11 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                 Text("VK", style = MaterialTheme.typography.titleMedium)
                 MrttChoice("Способ", if (vkTeamsCreds) "teams" else "account",
                     listOf("teams" to "VK Teams", "account" to "Аккаунт VK"), enabled) {
-                    scope.launch { store.saveVkTeamsCreds(it == "teams") }
+                    scope.launch {
+                        // Способ из ссылки относится только к этому профилю, и меняется он там же.
+                        if (state.ownMethod != null) store.saveOwnMethod(profileId, it)
+                        else store.saveVkTeamsCreds(it == "teams")
+                    }
                 }
                 if (!vkTeamsCreds && vkSignedIn) {
                     LaunchedEffect(details) {

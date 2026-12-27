@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -575,6 +576,20 @@ func TestConfigs(t *testing.T) {
 		t.Fatalf("link: %+v %v", profile, err)
 	}
 	path := base + "/" + config["id"].(string)
+	// VK Teams needs no accounts on the server.
+	teams := p.must("PATCH", path, map[string]any{"provider": "teams"})
+	text, err := openLink(strings.TrimPrefix(teams["link"].(string), "mrtt://"))
+	if err != nil || teams["provider"] != "teams" || !strings.Contains(text, url.QueryEscape(`"prov":"teams"`)) {
+		t.Fatalf("teams link: %s %v", text, err)
+	}
+	p.refused("PATCH", path, map[string]any{"provider": "other"}, 400, "bad_request")
+	if access := serverAccess(managedServer{}, "teams"); access != `{"prov":"teams"}` || serverAccess(managedServer{}, "vk") != "" {
+		t.Fatalf("a server without a pin: %s", access)
+	}
+	access := serverAccess(managedServer{CertPin: "sha256/AA=", APIPort: defaultAPIPort, DNSDomain: "t.example.com", DNSKey: "key"}, "teams")
+	if access != `{"pin":"sha256/AA=","prov":"teams","dns":"t.example.com","dk":"key"}` {
+		t.Fatalf("server access: %s", access)
+	}
 	if changed := p.must("PATCH", path, map[string]any{"enabled": false}); changed["enabled"] != false || changed["label"] != "Иван" || changed["max_devices"] != 2.0 {
 		t.Fatalf("disabled: %v", changed)
 	}
@@ -639,6 +654,12 @@ func TestSubscriptionAcrossServers(t *testing.T) {
 	text, err := openLink(strings.TrimPrefix(created["link"].(string), "mrttsub://"))
 	if err != nil || strings.Count(text, "mrtt://") != 2 {
 		t.Fatalf("subscription link: %s %v", text, err)
+	}
+
+	// The service of the subscription wins over the accounts it is bound to.
+	p.must("POST", "/servers/"+first+"/subscriptions/accounts", map[string]any{"accounts": map[string]any{"vk": []string{"vk-1"}}, "provider": "teams"})
+	if one.providers[member] != "teams" || one.subs[id].Provider != "teams" || one.bindings[member]["vk"] != "vk-1" {
+		t.Fatalf("teams for all: %v %+v", one.providers, one.subs[id])
 	}
 
 	p.must("POST", "/servers/"+second+"/subscriptions/"+id+"/enabled", map[string]bool{"enabled": false})

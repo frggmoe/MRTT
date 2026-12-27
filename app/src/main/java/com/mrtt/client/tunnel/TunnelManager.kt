@@ -469,7 +469,7 @@ object TunnelManager {
                 }
                 val personalMax = binding == null && provider == "max"
                 // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
-                val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
+                val teamsMode = binding == null && !personalMax && SettingsStore(appContext).teamsSelected(params.profileId)
                 val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
                 activeProviderLabel = providerLabel
                 connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }

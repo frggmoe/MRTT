@@ -86,7 +86,7 @@ object PingHelper {
                 val file = VkAuthWebViewManager.writeCredsFile(context, mapOf(PersonalMax.TURN_KEY to creds), temporary = true)
                 credsFile = file
                 cmd += listOf("-personal-max", "-vk", PersonalMax.TURN_KEY, "-vk-creds-file", file.absolutePath)
-            } else if (binding == null && store.vkTeamsCreds.first()) {
+            } else if (binding == null && store.teamsSelected(profile.id)) {
                 cmd += listOf("-vk", SettingsStore.TEAMS_LINK_PLACEHOLDER, "-vk-auth", "teams",
                     "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath)
             } else if (binding == null) {

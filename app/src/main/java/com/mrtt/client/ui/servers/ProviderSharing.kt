@@ -332,7 +332,12 @@ internal fun AccountSlotFields(
             Text("Потоки делятся между аккаунтами. Если один не отвечает, сервер берёт следующий.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        MrttChoice("Сервис по умолчанию", defaultProvider, listOf("vk" to "VK", "max" to "MAX"), enabled, onSelect = onDefaultProvider)
+        MrttChoice("Сервис по умолчанию", defaultProvider,
+            listOf("vk" to "VK", "max" to "MAX", "teams" to "VK Teams"), enabled, onSelect = onDefaultProvider)
+        if (defaultProvider == "teams") {
+            Text("Подключение через VK Teams, аккаунты сервера для него не нужны.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (error != null || loaded?.isEmpty() == true) {
             Text(error ?: "Аккаунтов на сервере пока нет. Добавьте их во вкладке «Аккаунты».", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)

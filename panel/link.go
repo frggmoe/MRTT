@@ -51,9 +51,15 @@ func openLink(payload string) (string, error) {
 	return string(text), err
 }
 
+// validService: what a link may name as its service. "teams" needs no account of the server.
+func validService(name string) bool { return name == "vk" || name == "max" || name == "teams" }
+
 // serverAccess lets the app get TURN without a direct connection to the VPS.
 func serverAccess(server managedServer, provider string) string {
 	if server.CertPin == "" {
+		if provider == "teams" { // it needs nothing from the server
+			return `{"prov":"teams"}`
+		}
 		return ""
 	}
 	access := struct {
@@ -66,7 +72,7 @@ func serverAccess(server managedServer, provider string) string {
 	if server.APIPort != defaultAPIPort {
 		access.Port = server.APIPort
 	}
-	if provider == "vk" || provider == "max" {
+	if validService(provider) {
 		access.Provider = provider
 	}
 	if server.DNSDomain != "" && server.DNSKey != "" {

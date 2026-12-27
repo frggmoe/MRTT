@@ -29,6 +29,27 @@ class LegacyMrttLinkTest {
     }
 
     @Test
+    fun teamsServiceSurvivesSharing() {
+        val key = "key-for-test-0001"
+        for (access in listOf("""{"prov":"teams"}""", """{"pin":"sha256/AA=","prov":"teams","dns":"t.example.com","dk":"$key"}""")) {
+            val sa = java.net.URLEncoder.encode(access, "UTF-8")
+            val profile = LegacyMrttLink.importProfile(link("connect?v=2&host=vpn.example&peer=56000&password=example&sa=$sa"))!!
+            assertEquals("teams", linkService(profile.serverAccess))
+            val shared = sharedAccess(profile.serverAccess, "vk", "teams")
+            assertEquals(access, LegacyMrttLink.importProfile(LegacyMrttLink.shareProfile(profile.copy(serverAccess = shared)))!!.serverAccess)
+        }
+        val access = """{"dns":"t.example.com","dk":"$key"}"""
+        assertEquals(access, sharedAccess(access, "vk", null))
+        assertEquals(access, sharedAccess(access, "vk", "account"))
+        val teams = sharedAccess(access, "vk", "teams")
+        assertEquals("teams", linkService(teams))
+        assertEquals(key, org.json.JSONObject(teams).getString("dk"))
+        assertEquals("max", linkService(sharedAccess(teams, "max", "teams")))
+        assertEquals("vk", linkService(sharedAccess(teams, null, null)))
+        assertEquals("teams", linkService(sharedAccess("", "vk", "teams")))
+    }
+
+    @Test
     fun rejectsAmbiguousAndTamperedLinks() {
         val valid = link("connect?v=2&host=vpn.example&peer=46000&password=example")
         assertNotNull(LegacyMrttLink.importProfile(valid))

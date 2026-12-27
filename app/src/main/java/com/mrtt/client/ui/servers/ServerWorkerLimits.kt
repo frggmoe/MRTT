@@ -8,13 +8,16 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Сервер версии 2.7 и старше не знает VK Teams как сервис по умолчанию. */
+internal const val TEAMS_NEEDS_UPDATE = "Чтобы выбрать VK Teams, обновите MRTT на сервере."
+
 internal data class WorkerLimitState(val defaults: Map<String, String> = emptyMap())
 
-private suspend fun limitsRequest(context: Context, server: ManagedServer, request: JSONObject): String =
+private suspend fun limitsRequest(context: Context, server: ManagedServer, request: JSONObject, failure: String? = null): String =
     withContext(Dispatchers.IO) {
         ManagedServerSSH.connect(context, server).use { ssh ->
             val payload = request.toString().toByteArray()
-            try { ssh.runRoot("/usr/local/bin/mrtt-server --worker-limits", payload) } finally { payload.fill(0) }
+            try { ssh.runRoot("/usr/local/bin/mrtt-server --worker-limits", payload, errorMessage = { failure }) } finally { payload.fill(0) }
         }
     }
 
@@ -25,5 +28,6 @@ internal suspend fun loadWorkerLimits(context: Context, server: ManagedServer, p
 }
 
 internal suspend fun setConfigDefaultProvider(context: Context, server: ManagedServer, password: String, provider: String) {
-    limitsRequest(context, server, JSONObject().put("op", "default").put("password", password).put("provider", provider))
+    limitsRequest(context, server, JSONObject().put("op", "default").put("password", password).put("provider", provider),
+        TEAMS_NEEDS_UPDATE.takeIf { provider == "teams" })
 }

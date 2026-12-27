@@ -62,7 +62,8 @@ private suspend fun ManagedServer.subscriptions(body: JSONObject? = null): List<
     val result = AdminApiClient.manage(ip, apiPort, adminApiToken, "/admin/subscriptions", body)
     val reply = when (result) {
         is AdminApiClient.Result.Success -> result.value
-        is AdminApiClient.Result.Failure -> error(result.message)
+        is AdminApiClient.Result.Failure -> error(if (body?.optString("provider") == "teams" &&
+            "invalid transport provider" in result.message) TEAMS_NEEDS_UPDATE else result.message)
     }.getJSONArray("subscriptions")
     return List(reply.length()) { index ->
         val item = reply.getJSONObject(index)
@@ -171,8 +172,8 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
             val accounts = inherited[source].orEmpty() + subscription.accounts
             val inheritedProvider = sourceDefaults[source].orEmpty()
             val provider = when {
-                subscription.provider in subscription.accounts -> subscription.provider
-                inheritedProvider in accounts -> inheritedProvider
+                subscription.provider == "teams" || subscription.provider in subscription.accounts -> subscription.provider
+                inheritedProvider == "teams" || inheritedProvider in accounts -> inheritedProvider
                 subscription.provider in accounts -> subscription.provider
                 else -> accounts.keys.firstOrNull() ?: subscription.provider
             }

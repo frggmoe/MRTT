@@ -232,7 +232,7 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 			writeAdminError(w, http.StatusBadRequest, "invalid subscription name or members")
 			return
 		}
-		if in.Provider != "vk" && in.Provider != "max" {
+		if !validLinkService(in.Provider) {
 			writeAdminError(w, http.StatusBadRequest, "invalid transport provider")
 			return
 		}
@@ -303,7 +303,7 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 			delete(existing, source)
 		}
 	case "defaults":
-		if in.Provider != "vk" && in.Provider != "max" {
+		if !validLinkService(in.Provider) {
 			writeAdminError(w, http.StatusBadRequest, "invalid transport provider")
 			return
 		}
