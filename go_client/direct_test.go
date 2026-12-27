@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +72,7 @@ func testDNSReply(t *testing.T, name string, addrs ...[4]byte) []byte {
 }
 
 func TestDirectLearnsSitesFromDNS(t *testing.T) {
-	sites := &directSites{learned: map[uint32]time.Time{}}
+	sites := newDirectSites()
 	has := func(addr string) bool { return sites.has(addrNumber(netip.MustParseAddr(addr))) }
 	reply := testDNSReply(t, "Site.example.test.", [4]byte{192, 0, 2, 1}, [4]byte{192, 0, 2, 2}, [4]byte{127, 0, 0, 1})
 	sites.learnPacket(reply)
@@ -214,24 +216,24 @@ func TestDirectKeepsTheRouteOfAConnection(t *testing.T) {
 	n := &directNet{flows: map[fetchFlow]*directFlow{}}
 	now := time.Now()
 	flow := fetchFlow{1, 443, 40000, 6}
-	if n.admit(flow, false, now) {
+	if n.admit(flow, false, false, now) {
 		t.Fatal("took over a connection opened through the tunnel")
 	}
-	if !n.admit(flow, true, now) || !n.admit(flow, false, now) {
+	if !n.admit(flow, true, true, now) || !n.admit(flow, false, false, now) {
 		t.Fatal("a direct connection is not kept")
 	}
 	n.hold(flow)
 	n.release(flow, directLinger)
-	if !n.admit(flow, false, now) {
+	if !n.admit(flow, false, false, now) {
 		t.Fatal("the last packets of a connection went to the tunnel")
 	}
 	for port := range directMaxFlows - 1 {
-		n.admit(fetchFlow{2, 443, uint16(port), 6}, true, now)
+		n.admit(fetchFlow{2, 443, uint16(port), 6}, true, true, now)
 	}
-	if n.admit(fetchFlow{3, 443, 1, 6}, true, now) {
+	if n.admit(fetchFlow{3, 443, 1, 6}, true, true, now) {
 		t.Fatal("the limit is not applied")
 	}
-	if !n.admit(fetchFlow{3, 443, 1, 6}, true, now.Add(2*directLinger)) {
+	if !n.admit(fetchFlow{3, 443, 1, 6}, true, true, now.Add(2*directLinger)) {
 		t.Fatal("finished connections still take places")
 	}
 	udp := fetchFlow{4, 443, 1, 17}
@@ -239,5 +241,116 @@ func TestDirectKeepsTheRouteOfAConnection(t *testing.T) {
 	n.release(udp, 0)
 	if n.flows[udp] != nil {
 		t.Fatal("a finished UDP flow is kept")
+	}
+}
+
+// The same ports may be taken by a new connection to a site that is no longer listed.
+func TestDirectForgetsFinishedConnections(t *testing.T) {
+	n := &directNet{flows: map[fetchFlow]*directFlow{}}
+	now := time.Now()
+	flow := fetchFlow{1, 443, 40000, 6}
+	n.hold(flow)
+	if !n.admit(flow, true, false, now.Add(time.Hour)) {
+		t.Fatal("a working connection was dropped")
+	}
+	n.release(flow, directLinger)
+	later := now.Add(2 * directLinger)
+	if !n.admit(flow, false, false, later) {
+		t.Fatal("a slow reader lost the end of its connection")
+	}
+	if n.admit(flow, true, false, later) || n.flows[flow] != nil {
+		t.Fatal("a new connection got the route of a finished one")
+	}
+	if !n.admit(flow, true, true, later) {
+		t.Fatal("a listed site does not go direct again")
+	}
+}
+
+func TestDirectWaitsForTheList(t *testing.T) {
+	sites := newDirectSites()
+	if sites.wait(t.Context(), time.Millisecond) {
+		t.Fatal("did not wait for the list")
+	}
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	if sites.wait(stopped, time.Minute) {
+		t.Fatal("a stopped core reported a list")
+	}
+	path := filepath.Join(t.TempDir(), "rules")
+	if err := os.WriteFile(path, []byte("192.0.2.0/24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	go sites.load("0|" + path)
+	if !sites.wait(t.Context(), 10*time.Second) || !sites.has(addrNumber(netip.MustParseAddr("192.0.2.1"))) {
+		t.Fatal("traffic was let in before the list")
+	}
+	sites.load("0|")
+	if sites.rules.Load() != nil {
+		t.Fatal("an empty command keeps the list")
+	}
+	for _, command := range []string{"0|", "0|" + path + ".missing"} {
+		sites := newDirectSites()
+		sites.load(command)
+		if !sites.wait(t.Context(), 10*time.Second) {
+			t.Fatalf("%q does not let traffic in", command)
+		}
+	}
+}
+
+// blockedOutput holds every packet written to the applications.
+type blockedOutput struct {
+	netstackPackets
+	entered, release chan struct{}
+}
+
+func (b blockedOutput) Write(packet []byte) (int, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return len(packet), nil
+}
+
+func TestShutdownWaitsForDirectOutput(t *testing.T) {
+	previous := tunnelDirect.rules.Load()
+	tunnelDirect.set(testDirectRules(t, "192.0.2.0/24"))
+	defer tunnelDirect.set(previous)
+	device, network, err := newTunnelNetwork("10.70.0.2", "192.0.2.53", "1280")
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := blockedOutput{netstackPackets{device}, make(chan struct{}, 1), make(chan struct{})}
+	d := NewDispatcherPendingTUN(t.Context(), NewStats())
+	d.tunMTU = 1280
+	d.directDial = func(context.Context, string, string) (net.Conn, error) { return nil, io.ErrUnexpectedEOF }
+	d.AttachTUN(output)
+	dialCtx, cancel := context.WithCancel(t.Context())
+	dialed := make(chan struct{})
+	go func() {
+		defer close(dialed)
+		if conn, err := network.DialContext(dialCtx, "tcp4", "192.0.2.10:443"); err == nil {
+			conn.Close()
+		}
+	}()
+	select {
+	case <-output.entered:
+	case <-time.After(10 * time.Second):
+		t.Error("the refusal was not written")
+	}
+	cancel()
+	<-dialed
+	done := make(chan struct{})
+	go func() { d.Shutdown(); close(done) }()
+	select {
+	case <-done:
+		t.Error("Shutdown did not wait for the writer")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(output.release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Shutdown is stuck")
 	}
 }

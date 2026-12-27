@@ -225,6 +225,7 @@ func main() {
 	turnTCP := flag.Bool("turn-tcp", false, "то же, что -turn-transport tcp (оставлено для совместимости)")
 	turnTransport := flag.String("turn-transport", "", "транспорт до TURN-relay VK: udp или tcp (по умолчанию udp, или tcp при -turn-tcp)")
 	tunFdSock := flag.String("tun-fd-sock", "", "unix-сокет для получения TUN fd от Android (только -mode rawtun)")
+	directRulesFlag := flag.Bool("direct-rules", false, "не принимать трафик из TUN, пока приложение не пришлёт DIRECT_RULES")
 	cascadeTun := flag.String("cascade-tun", "", "Linux: интерфейс прямого выхода через MRTT raw-IP")
 	cascadeHook := flag.String("cascade-hook", "", "Linux: исполняемый хук настройки маршрута после поднятия TUN")
 	cascadePasswordFile := flag.String("cascade-password-file", "", "Linux: файл пароля выделенного профиля выхода")
@@ -578,6 +579,9 @@ func main() {
 				rawDiagf("recvTunFD успешен на попытке #%d, fd=%v", attempt, tunFile.Fd())
 				tunnelDNSRules.setServers(dnsCSV)
 				disp.tunMTU, _ = strconv.Atoi(mtuStr)
+				if *directRulesFlag && !tunnelDirect.wait(ctx, directLoadWait) && ctx.Err() == nil {
+					log.Println("[ОБХОД] Список не пришёл вовремя, трафик пошёл без него")
+				}
 				disp.AttachTUN(tunFile)
 				if *httpSocket != "" {
 					if err := startTunnelFetch(ctx, disp, ip, dnsCSV, mtuStr, *httpSocket); err != nil {

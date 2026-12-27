@@ -608,6 +608,7 @@ object TunnelManager {
                         rawTunSockName = TunFdBridge.newSocketName()
                         cmd.add("-tun-fd-sock")
                         cmd.add(TunFdBridge.goSockPath(rawTunSockName))
+                        cmd.add("-direct-rules") // sendDirectRules() вызывается при каждом старте
                         val httpSocket = java.io.File(appContext.cacheDir, "${rawTunSockName.takeLast(16)}.http")
                         serviceHttpSocket = httpSocket.absolutePath
                         cmd.addAll(listOf("-http-socket", httpSocket.absolutePath))
@@ -2181,12 +2182,15 @@ object TunnelManager {
         }
     }
 
-    /** Передаёт ядру список сайтов, которые идут мимо VPN (go_client/direct.go). */
+    /**
+     * Передаёт ядру список сайтов, которые идут мимо VPN (go_client/direct.go).
+     * Команда нужна и без списка: до неё ядро не принимает трафик.
+     */
     internal fun sendDirectRules(context: Context) {
         val file = BypassRoutes.directFile(context)
-        if (!file.isFile) return
+        val path = if (file.isFile) file.absolutePath else ""
         val plainDns = if (NetworkDns.strictPrivateDns(context) == null) 1 else 0
-        if (!writeGoCommand("DIRECT_RULES|$plainDns|${file.absolutePath}")) {
+        if (!writeGoCommand("DIRECT_RULES|$plainDns|$path")) {
             addRawDiagLog("Список обхода не передан ядру", isError = true)
         }
     }

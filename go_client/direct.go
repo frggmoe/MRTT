@@ -10,7 +10,8 @@ package main
 //
 // Список присылает приложение: DIRECT_RULES|<0 или 1>|<файл>. В файле по одному
 // правилу в строке: сеть, домен или *.домен (вместе с поддоменами). 1 — можно
-// мешать шифрованному DNS к серверам туннеля, чтобы видеть ответы DNS.
+// мешать шифрованному DNS к серверам туннеля, чтобы видеть ответы DNS. Пустое имя
+// файла — списка нет. С флагом -direct-rules ядро ждёт команду до приёма трафика.
 
 import (
 	"bufio"
@@ -56,6 +57,7 @@ const (
 	directLinger      = time.Minute
 	directHalfClosed  = 2 * time.Minute
 	directUDPIdle     = 2 * time.Minute
+	directLoadWait    = 5 * time.Second
 )
 
 type directRange struct{ from, to uint32 }
@@ -141,13 +143,39 @@ type directSites struct {
 	rules   atomic.Pointer[directRules]
 	mu      sync.Mutex
 	learned map[uint32]time.Time
+
+	loadOnce sync.Once
+	loaded   chan struct{} // закрыт после первой команды DIRECT_RULES
 }
 
-var tunnelDirect = &directSites{learned: make(map[uint32]time.Time)}
+func newDirectSites() *directSites {
+	return &directSites{learned: make(map[uint32]time.Time), loaded: make(chan struct{})}
+}
+
+var tunnelDirect = newDirectSites()
+
+// wait ждёт первую команду DIRECT_RULES: соединение, открытое раньше неё, ушло бы
+// в туннель и осталось там.
+func (s *directSites) wait(ctx context.Context, limit time.Duration) bool {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-s.loaded:
+		return true
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	return false
+}
 
 // load принимает «<0 или 1>|<файл>» из stdin.
 func (s *directSites) load(command string) {
+	defer s.loadOnce.Do(func() { close(s.loaded) })
 	plain, path, _ := strings.Cut(command, "|")
+	if path == "" {
+		s.set(nil)
+		return
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		log.Printf("[ОБХОД] Список не прочитан: %v", err)
@@ -266,7 +294,7 @@ type directNet struct {
 	flows map[fetchFlow]*directFlow
 }
 
-func newDirectNet(ctx context.Context, mtu int, output io.Writer) (*directNet, error) {
+func newDirectNet(ctx context.Context, mtu int) (*directNet, error) {
 	if mtu < 576 || mtu > 1500 {
 		mtu = 1280
 	}
@@ -301,31 +329,39 @@ func newDirectNet(ctx context.Context, mtu int, output io.Writer) (*directNet, e
 	n.stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
 	n.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(n.stack, 0, directMaxFlows, n.serveTCP).HandlePacket)
 	n.stack.SetTransportProtocolHandler(udp.ProtocolNumber, udp.NewForwarder(n.stack, n.serveUDP).HandlePacket)
-	go func() {
-		defer n.stack.Close()
-		for {
-			packet := n.link.ReadContext(ctx)
-			if packet == nil {
-				return
-			}
-			view := packet.ToView()
-			packet.DecRef()
-			_, _ = output.Write(view.AsSlice())
-			view.Release()
-		}
-	}()
 	return n, nil
 }
 
+// run отдаёт приложениям пакеты стека, пока не закончится ctx.
+func (n *directNet) run(output io.Writer) {
+	defer n.stack.Close()
+	for {
+		packet := n.link.ReadContext(n.ctx)
+		if packet == nil {
+			return
+		}
+		view := packet.ToView()
+		packet.DecRef()
+		_, _ = output.Write(view.AsSlice())
+		view.Release()
+	}
+}
+
 // admit решает, вести ли пакет напрямую. Решение принимается один раз, в начале
-// соединения: открытое через VPN соединение там и остаётся.
-func (n *directNet) admit(flow fetchFlow, opening bool, now time.Time) bool {
+// соединения: открытое через VPN соединение там и остаётся. first — пакет может быть
+// началом соединения, listed — его сайт в списке.
+func (n *directNet) admit(flow fetchFlow, first, listed bool, now time.Time) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if known := n.flows[flow]; known != nil {
-		return true
+		// Прочие пакеты срок не проверяют: приложение может долго дочитывать
+		// соединение, которое сайт уже закрыл.
+		if !first || known.active > 0 || !now.After(known.until) {
+			return true
+		}
+		delete(n.flows, flow) // Те же порты заняло новое соединение.
 	}
-	if !opening {
+	if !first || !listed {
 		return false
 	}
 	if len(n.flows) >= directMaxFlows {
@@ -508,20 +544,20 @@ func (d *Dispatcher) handleDirect(packet []byte, sites *directSites) bool {
 	if !ok || binary.BigEndian.Uint16(packet[6:])&0x3fff != 0 {
 		return false
 	}
-	opening := flow.protocol == 17
-	if start := int(packet[0]&15) * 4; !opening {
+	first := flow.protocol == 17
+	if start := int(packet[0]&15) * 4; !first {
 		if len(packet) < start+20 {
 			return false
 		}
-		opening = packet[start+13]&0x12 == 0x02 // SYN без ACK
+		first = packet[start+13]&0x12 == 0x02 // SYN без ACK
 	}
 	// DNS туннеля остаётся в туннеле, даже если попал в сеть из списка.
-	opening = opening && sites.has(flow.remote) && !tunnelDNSRules.isServer(netip.AddrFrom4([4]byte(packet[16:20])))
+	listed := first && sites.has(flow.remote) && !tunnelDNSRules.isServer(netip.AddrFrom4([4]byte(packet[16:20])))
 	if d.direct == nil {
-		if !opening {
+		if !listed {
 			return false
 		}
-		network, err := newDirectNet(d.ctx, d.tunMTU, d.tunFile)
+		network, err := newDirectNet(d.ctx, d.tunMTU)
 		if err != nil {
 			log.Printf("[ОБХОД] %v", err)
 			sites.rules.Store(nil)
@@ -531,8 +567,9 @@ func (d *Dispatcher) handleDirect(packet []byte, sites *directSites) bool {
 			network.dial = d.directDial
 		}
 		d.direct = network
+		d.wg.Go(func() { network.run(d.tunFile) })
 	}
-	if !d.direct.admit(flow, opening, time.Now()) {
+	if !d.direct.admit(flow, first, listed, time.Now()) {
 		return false
 	}
 	d.direct.inject(packet)
