@@ -35,10 +35,7 @@ func (s *maxAccountStore) listAccounts() (map[string]string, error) {
 		if err != nil {
 			continue
 		}
-		accounts[id] = "max"
-		if account.Transport == "vk" {
-			accounts[id] = "vk"
-		}
+		accounts[id] = accountProviderFor(account.Transport)
 	}
 	return accounts, nil
 }
@@ -99,10 +96,7 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		provider := "max"
-		if account.Transport == "vk" {
-			provider = "vk"
-		}
+		provider := accountProviderFor(account.Transport)
 		if slices.Contains(byProvider[provider], id) || registry.Sockets[provider] != "" {
 			return nil, errors.New("repeated account or external provider adapter")
 		}
