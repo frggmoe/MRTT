@@ -133,6 +133,36 @@ class BypassRoutePlanTest {
     }
 
     @Test
+    fun ownSitesTakePlacesBeforeReadyLists() {
+        val rules = listOf("geosite:ru", "gosuslugi.ru", "my-site.example", "nic.ru", "ip.nic.ru")
+        assertEquals(listOf("my-site.example", "ip.nic.ru", "gosuslugi.ru", "nic.ru", "geosite:ru"),
+            rules.sortedBy { BypassRoutes.rulePriority(it) })
+    }
+
+    @Test
+    fun sitesThatDidNotFitAreNamed() {
+        val sites = scattered.mapIndexed { index, address -> "site$index.example" to listOf(address) }
+        val plan = BypassRoutes.planRoutes(scattered, emptyList(), native = false)
+        val dropped = BypassRoutes.droppedRules(scattered, sites, plan)
+        assertEquals(sites.drop(plan.applied).map { it.first }, dropped)
+        val text = BypassRoutes.BuildResult("", plan.applied, emptyList(), true, dropped = dropped).problems().orEmpty()
+        assertTrue(text, "${dropped.size}" in text && dropped.first() in text)
+        val whole = BypassRoutes.planRoutes(scattered, emptyList(), native = true)
+        assertTrue(BypassRoutes.droppedRules(scattered, sites, whole).isEmpty())
+    }
+
+    @Test
+    fun changedListAsksToReconnect() {
+        fun note(saved: String, applied: BypassRoutes.Applied?) = BypassRoutes.connectionNote(saved, applied)
+        assertEquals(null, note("a.example", null))
+        assertEquals(null, note("a.example", BypassRoutes.Applied("a.example")))
+        assertTrue("Переподключите" in note("", BypassRoutes.Applied("a.example")).orEmpty())
+        assertTrue("Переподключите" in note("a.example", BypassRoutes.Applied("")).orEmpty())
+        assertTrue("сервер" in note("a.example", BypassRoutes.Applied(null)).orEmpty())
+        assertEquals(null, note("", BypassRoutes.Applied(null)))
+    }
+
+    @Test
     fun everyFailedSiteIsAskedAgain() {
         val hosts = List(2001) { "site$it.example" }
         val attempts = hashMapOf<String, Long>()

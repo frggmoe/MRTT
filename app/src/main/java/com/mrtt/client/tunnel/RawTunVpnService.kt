@@ -69,6 +69,7 @@ class RawTunVpnService : VpnService() {
     private suspend fun establishOnce(ip: String, dnsCsv: String, mtu: Int, routing: String, excludeLimit: Int): ParcelFileDescriptor {
         val builder = Builder()
         var excluded = emptyList<Ipv4Cidr>()
+        var bypass = BypassRoutes.Applied(null)
         runCatching {
             builder.setSession("MRTT")
             diag("Builder.setSession OK")
@@ -106,7 +107,8 @@ class RawTunVpnService : VpnService() {
 
         val routes = if (routing.isEmpty()) {
             applyAppFilters(builder)
-            val plan = localRoutes(dnsServers)
+            val (raw, plan) = localRoutes(dnsServers)
+            bypass = BypassRoutes.Applied(raw)
             excluded = plan.excluded.take(excludeLimit)
             (listOf(plan.allowedIps.ifBlank { "0.0.0.0/0" }) + plan.kept).joinToString(", ")
         } else {
@@ -165,6 +167,7 @@ class RawTunVpnService : VpnService() {
             error("android: VpnService.Builder.establish() failed")
         }
         tunFd = pfd
+        appliedBypass.value = bypass
         runCatching { previousTun?.close() }
         diag("Raw TUN established OK: fd=${pfd.fd} ip=$ip mtu=$mtu")
         Log.i(TAG, "Raw TUN established fd=${pfd.fd} ip=$ip mtu=$mtu")
@@ -183,22 +186,23 @@ class RawTunVpnService : VpnService() {
      * маршрутов уже установленного интерфейса. Если список меняют при
      * активном Raw-туннеле, применится только при следующем подключении.
      */
-    private fun localRoutes(dnsServers: List<String>): BypassRoutes.BuildResult {
+    private fun localRoutes(dnsServers: List<String>): Pair<String, BypassRoutes.BuildResult> {
         val full = BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false)
         if (FORCE_FULL_TUNNEL) {
             diag("FORCE_FULL_TUNNEL: игнорирую bypass routes — 0.0.0.0/0")
-            return full
+            return "" to full
         }
         val store = SettingsStore(applicationContext)
         val raw = runBlocking(Dispatchers.IO) { store.bypassRoutes.first() }
         diag("Bypass routes raw setting: ${if (raw.isBlank()) "(empty)" else raw.take(500)}")
-        if (raw.isBlank()) return full
+        if (raw.isBlank()) return raw to full
         val result = BypassRoutes.buildAllowedIps(raw, applicationContext, protectedIps = dnsServers)
         diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} native=${result.excluded.size} truncated=${result.truncated} pending=${result.pending} unresolved=${result.unresolved.size} ${result.unresolved.take(10)} geoErrors=${result.geoErrors}")
         if (result.truncated) {
             Log.w(TAG, "Bypass routes truncated (excludes=${result.excludeCount})")
+            diag("Не поместилось сайтов: ${result.dropped.size} ${result.dropped.take(10)}", isError = true)
         }
-        return result
+        return raw to result
     }
 
     private fun applyAppFilters(builder: Builder) {
@@ -248,12 +252,16 @@ class RawTunVpnService : VpnService() {
     fun closeTun() {
         runCatching { tunFd?.close() }
         tunFd = null
+        appliedBypass.value = null
     }
 
     fun currentTunFd(): ParcelFileDescriptor? = tunFd
 
     companion object {
         private const val TAG = "RawTunVpnService"
+
+        /** Список обхода, с которым поднят текущий TUN; null — TUN нет. */
+        val appliedBypass = kotlinx.coroutines.flow.MutableStateFlow<BypassRoutes.Applied?>(null)
 
         @Volatile
         var instance: RawTunVpnService? = null
