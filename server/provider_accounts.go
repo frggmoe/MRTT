@@ -63,21 +63,6 @@ func (a maxAccount) valid() bool {
 			a.GroupID == "" && len(a.UserAgent) == 0 &&
 			len(a.Cookies) <= webcookies.Limit && !strings.ContainsAny(a.Cookies, "\r\n")
 	}
-	if a.Transport == "ok" {
-		if len(a.VKCalls) >= vkCallSlots {
-			return false
-		}
-		for _, call := range a.VKCalls {
-			if call.ID != "" && !maxConversationID.MatchString(call.ID) {
-				return false
-			}
-		}
-		return len(a.Cookies) > 0 && len(a.Cookies) <= webcookies.Limit && !strings.ContainsAny(a.Cookies, "\r\n") &&
-			len(a.Token) <= 8192 &&
-			len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
-			(a.ConversationID == "" || maxConversationID.MatchString(a.ConversationID)) &&
-			len(a.GroupID) <= 128 && len(a.UserAgent) == 0
-	}
 	return a.Cookies == "" && len(a.VKCalls) == 0 && (a.Transport == "web" || a.Transport == "app") &&
 		len(a.Token) > 0 && len(a.Token) <= 8192 &&
 		len(a.DeviceID) > 0 && len(a.DeviceID) <= 128 &&
@@ -248,7 +233,7 @@ func (s *maxAccountStore) importAccount(id string, from io.Reader) error {
 	}
 	defer clear(data)
 	previous, err := s.load(id)
-	if err == nil && accountProviderFor(previous.Transport) != accountProviderFor(account.Transport) {
+	if err == nil && (previous.Transport == "vk") != (account.Transport == "vk") {
 		return errors.New("account ID already belongs to a different provider")
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -263,14 +248,10 @@ type accountBindingProvider struct {
 	calls string
 	http  *http.Client
 	vkAPI string
-	okAPI string
 	// Tokens taken here from VK sessions, per account.
 	vkTokens  vkSessionTokens
 	vkCallsMu sync.Mutex
 	vkCalls   map[string]*vkSessionCalls
-	okCacheMu sync.Mutex
-	okTokens  map[string]cachedOKToken
-	okJars    map[string]okCookieJar
 	// Call tokens of MAX accounts, see maxCallToken.
 	maxTokensMu sync.Mutex
 	maxTokens   map[string]maxCallToken
@@ -329,7 +310,6 @@ func newAccountBindingProvider(store *maxAccountStore) *accountBindingProvider {
 		store: store, auth: maxAuthTransport{maxWebSocket, client, dialMAXApp},
 		calls: "https://calls.okcdn.ru/fb.do", http: client,
 		vkAPI: "https://api.vk.ru/method/messages.getCallToken?v=5.285&client_id=6287487",
-		okAPI: "https://ok.ru/web-api/v2/videochat/getCallToken",
 	}
 }
 
@@ -347,7 +327,7 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	if err != nil {
 		return lease, err
 	}
-	if grant.Provider != accountProviderFor(account.Transport) {
+	if (grant.Provider == "vk") != (account.Transport == "vk") {
 		return lease, errors.New("TURN binding: account belongs to another provider")
 	}
 	if grant.callSession != "" {
@@ -372,14 +352,6 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 			}
 		}()
 		keep := func(string) {} // stored above, once the exchange is over
-		if grant.Provider == "ok" {
-			lease, err := p.okLeaseForCall(ctx, grant, account, call)
-			if errors.Is(err, errCallsGone) && call.ID != "" && time.Since(time.Unix(call.LastRepair, 0)) >= 5*time.Minute {
-				call.ID, call.LastRepair = "", time.Now().Unix()
-				return p.okLeaseForCall(ctx, grant, account, call)
-			}
-			return lease, err
-		}
 		lease, err := p.vkLeaseForCall(ctx, grant, &account, call, keep)
 		if errors.Is(err, errCallsGone) && call.ID != "" && time.Since(time.Unix(call.LastRepair, 0)) >= 5*time.Minute {
 			call.ID, call.LastRepair = "", time.Now().Unix()
@@ -402,10 +374,6 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 					log.Printf("VK: renewed session is not saved yet: %v", err)
 				}
 			})
-		}
-	} else if grant.Provider == "ok" {
-		fetch = func(a maxAccount) (bindingLease, error) {
-			return p.okLease(ctx, grant, a)
 		}
 	} else {
 		// MAX ends an empty call by itself: five minutes without a repair left

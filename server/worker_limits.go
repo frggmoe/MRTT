@@ -45,7 +45,7 @@ func manageWorkerLimits(path string, input io.Reader) (any, error) {
 		}
 		return map[string]any{"defaults": defaults}, nil
 	case "default":
-		if request.Password == "" || len(request.Password) > 256 || !isValidDefaultProvider(request.Provider) {
+		if request.Password == "" || len(request.Password) > 256 || (request.Provider != "vk" && request.Provider != "max") {
 			return nil, errors.New("invalid default service")
 		}
 	default:
