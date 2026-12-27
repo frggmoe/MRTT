@@ -129,6 +129,7 @@ type benchPeer struct {
 	state   *ObfsState
 	in      chan []byte
 	expired *deadline.Deadline
+	ended   atomic.Bool
 }
 
 func (p *benchPeer) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -183,7 +184,7 @@ func serveBenchPeers(socket *net.UDPConn) {
 			continue
 		}
 		peer := peers[addr.String()]
-		if peer == nil {
+		if peer == nil || peer.ended.Load() { // a relay port may be given out again
 			cfg, _ := NewObfsConfig("audio")
 			state, _ := NewObfsState()
 			peer = &benchPeer{UDPConn: socket, addr: addr, key: key, cfg: cfg, state: state,
@@ -199,6 +200,7 @@ func serveBenchPeers(socket *net.UDPConn) {
 }
 
 func serveBenchPeer(peer *benchPeer, config *dtls.Config) {
+	defer peer.ended.Store(true)
 	conn, err := dtls.Server(peer, peer.addr, config)
 	if err != nil {
 		return

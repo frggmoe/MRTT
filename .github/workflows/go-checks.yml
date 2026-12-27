@@ -87,7 +87,7 @@ jobs:
               for transport in udp tcp; do
                 for version in old new; do
                   MRTT_BENCH_SESSIONS=$sessions MRTT_BENCH_TRANSPORT=$transport \
-                    "$RUNNER_TEMP/$version.test" -test.run '^TestSessionBench$' -test.count=1 > out.txt || { cat out.txt; exit 1; }
+                    "$RUNNER_TEMP/$version.test" -test.run '^TestSessionBench$' -test.count=1 > out.txt || { echo "$version failed"; cat out.txt; exit 1; }
                   grep '^BENCH' out.txt | sed "s/^BENCH/$version/"
                 done
               done
