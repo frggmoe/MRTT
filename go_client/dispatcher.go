@@ -123,6 +123,9 @@ type Dispatcher struct {
 	httpProxy        atomic.Pointer[tunnelFetchProxy]
 	started          time.Time
 	tunFile          packetDevice // не nil в -mode rawtun: сырые IP-пакеты вместо локального WG-loopback
+	tunMTU           int
+	direct           *directNet // сайты мимо VPN (direct.go); создаёт и читает только readLoop
+	directDial       func(ctx context.Context, network, address string) (net.Conn, error)
 	ready            chan struct{}
 	firstWorkerReady chan struct{}
 	firstWorkerAt    time.Time
@@ -321,6 +324,8 @@ func (d *Dispatcher) readLoop() {
 
 		if d.tunFile == nil {
 			d.clientAddr.Store(&addr)
+		} else if d.handleDirect(buf[:n], tunnelDirect) {
+			continue // Мимо VPN: в его счётчики не входит.
 		}
 		d.stats.TotalBytesUp.Add(int64(n))
 
@@ -510,6 +515,7 @@ func (d *Dispatcher) writeLoop() {
 				if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
 					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
 				}
+				tunnelDirect.learnPacket(pkt)
 				if dnsRulesMode.Load() == dnsRulesPerApp {
 					clearPacketDNSTTL(pkt)
 				}

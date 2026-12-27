@@ -2181,6 +2181,16 @@ object TunnelManager {
         }
     }
 
+    /** Передаёт ядру список сайтов, которые идут мимо VPN (go_client/direct.go). */
+    internal fun sendDirectRules(context: Context) {
+        val file = BypassRoutes.directFile(context)
+        if (!file.isFile) return
+        val plainDns = if (NetworkDns.strictPrivateDns(context) == null) 1 else 0
+        if (!writeGoCommand("DIRECT_RULES|$plainDns|${file.absolutePath}")) {
+            addRawDiagLog("Список обхода не передан ядру", isError = true)
+        }
+    }
+
     private fun answerDnsQuestion(asked: Process, line: String) {
         val context = lastContext?.get() ?: return
         scope.launch(Dispatchers.Default) {

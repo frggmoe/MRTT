@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -171,6 +172,8 @@ func main() {
 				tunnelDNSRules.answer(strings.TrimPrefix(line, "DNS_ANSWER|"))
 			case strings.HasPrefix(line, "DNS_RULES|"):
 				setDNSRulesMode(strings.TrimPrefix(line, "DNS_RULES|"))
+			case strings.HasPrefix(line, "DIRECT_RULES|"):
+				tunnelDirect.load(strings.TrimPrefix(line, "DIRECT_RULES|"))
 			case line == "PAUSE":
 				atomic.StoreInt32(&pauseFlag, 1)
 			case line == "RESUME":
@@ -574,6 +577,7 @@ func main() {
 				}
 				rawDiagf("recvTunFD успешен на попытке #%d, fd=%v", attempt, tunFile.Fd())
 				tunnelDNSRules.setServers(dnsCSV)
+				disp.tunMTU, _ = strconv.Atoi(mtuStr)
 				disp.AttachTUN(tunFile)
 				if *httpSocket != "" {
 					if err := startTunnelFetch(ctx, disp, ip, dnsCSV, mtuStr, *httpSocket); err != nil {

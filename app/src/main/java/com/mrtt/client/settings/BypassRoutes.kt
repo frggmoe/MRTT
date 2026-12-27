@@ -79,15 +79,13 @@ object BypassRoutes {
         val kept: List<Ipv4Cidr> = emptyList(),
         /** Доменов, чьи адреса ещё определяются. */
         val pending: Int = 0,
-        /** Правила, чьи адреса не поместились: эти сайты идут через VPN. */
-        val dropped: List<String> = emptyList(),
+        /** Весь список для ядра (go_client/direct.go): оно ведёт мимо VPN то, что не исключил Android. */
+        val direct: List<String> = emptyList(),
     ) {
         /** Что из списка не применилось; null — применилось всё. */
         fun problems(): String? = buildList {
             addAll(geoErrors.take(2))
-            if (dropped.isNotEmpty()) add("Не поместилось сайтов: ${dropped.size} (${dropped.take(2).joinToString()}" +
-                (if (dropped.size > 2) " и другие" else "") + "). Они пойдут через VPN: сократите список")
-            else if (truncated) add("Список урезан — слишком много адресов")
+            if (truncated) add("Список исключает все адреса и не применён: весь трафик идёт через VPN")
             if (unresolved.isNotEmpty()) add("Не резолвится: ${unresolved.take(2).joinToString()}" +
                 if (unresolved.size > 2) " и ещё ${unresolved.size - 2}" else "")
             if (pending > 0) add("Ещё не определены адреса: $pending. Они добавятся при следующих подключениях, " +
@@ -113,13 +111,25 @@ object BypassRoutes {
         else -> 0
     }
 
-    /** Правила из [sites], у которых в [plan] вошли не все адреса; [explicit] — в порядке планирования. */
-    internal fun droppedRules(
-        explicit: Collection<Ipv4Cidr>, sites: List<Pair<String, Collection<Ipv4Cidr>>>, plan: RoutePlan,
-    ): List<String> {
-        if (!plan.truncated) return emptyList()
-        val fitted = explicit.map { it.networkCidr() }.distinct().take(plan.applied).toSet()
-        return sites.filter { (_, addresses) -> addresses.any { it.networkCidr() !in fitted } }.map { it.first }
+    private val DIRECT_NAME = Regex("^(\\*\\.)?[a-z0-9_-]+(\\.[a-z0-9_-]+)*$")
+
+    /** Строки списка для ядра: сети и домены, «*.» — вместе с поддоменами. */
+    internal fun directLines(networks: Collection<Ipv4Cidr>, names: Collection<String>): List<String> =
+        networks.map { it.networkCidr().toString() }.distinct() +
+            names.map { it.lowercase(Locale.US) }.filter { it.matches(DIRECT_NAME) }.distinct()
+
+    fun directFile(context: Context): File = File(context.noBackupFilesDir, "direct_rules.txt")
+
+    /** Сохраняет список для ядра; пустой — удаляет. */
+    fun saveDirect(context: Context, lines: List<String>) {
+        val file = directFile(context)
+        if (lines.isEmpty()) {
+            file.delete()
+            return
+        }
+        val temp = File(file.path + ".tmp")
+        temp.bufferedWriter().use { output -> lines.forEach { output.write(it); output.write("\n") } }
+        check(temp.renameTo(file)) { "Не удалось сохранить список обхода" }
     }
 
     internal data class RoutePlan(
@@ -222,25 +232,27 @@ object BypassRoutes {
         val geoErrors: List<String>,
         val resolvedPreview: List<String>,
         val pending: Int,
-        /** Правила с найденными адресами, все они есть в [explicit]. */
-        val sites: List<Pair<String, Collection<Ipv4Cidr>>>,
+        /** Домены правил: ядро узнаёт их новые адреса из ответов DNS. */
+        val names: Collection<String>,
         /** Есть домены без адресов, о которых DNS промолчал. */
         val silent: Boolean = false,
     ) {
         fun result(plan: RoutePlan): BuildResult {
+            // Исключено всё: такой список не применяется ни системой, ни ядром.
+            val unusable = plan.truncated && plan.applied == 0
             Log.d(TAG, "bypass explicit=${explicit.size} geo=${geo.size} applied=${plan.applied} allowed=${plan.allowed.size} " +
                 "excluded=${plan.excluded.size} unresolved=${unresolved.size} pending=$pending truncated=${plan.truncated}")
             return BuildResult(
                 allowedIps = plan.allowed.joinToString(", "),
                 excludeCount = plan.applied,
                 unresolved = unresolved,
-                truncated = plan.truncated,
+                truncated = unusable,
                 resolvedPreview = resolvedPreview,
                 geoErrors = geoErrors,
                 excluded = plan.excluded,
                 kept = plan.kept,
                 pending = pending,
-                dropped = droppedRules(explicit, sites, plan),
+                direct = if (unusable) emptyList() else directLines(explicit + geo, names),
             )
         }
     }
@@ -251,7 +263,7 @@ object BypassRoutes {
 
         val explicit = linkedSetOf<Ipv4Cidr>()
         val geo = ArrayList<Ipv4Cidr>()
-        val sites = ArrayList<Pair<String, Collection<Ipv4Cidr>>>()
+        val siteNames = linkedSetOf<String>()
         val unresolved = mutableListOf<String>()
         val geoErrors = mutableListOf<String>()
         val domains = LinkedHashMap<String, List<String>>()
@@ -262,7 +274,10 @@ object BypassRoutes {
                 try {
                     val entries = databases.entries(rule, MAX_GEO_ENTRIES, truncate = true)
                     if (kind == GeoKind.IP) entries.mapNotNullTo(geo) { entry -> parseCidr(entry)?.takeIf { it.prefixLen > 0 } }
-                    else domains[rule] = entries.flatMap { domainLookupHosts(it).orEmpty() }
+                    else {
+                        domains[rule] = entries.flatMap { domainLookupHosts(it).orEmpty() }
+                        siteNames += entries
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -271,10 +286,11 @@ object BypassRoutes {
                 continue
             }
             val address = parseRule(rule)
-            if (address != null) {
-                explicit += address
-                sites += rule to address
-            } else domainLookupHosts(rule)?.let { domains[rule] = it } ?: unresolved.add(rule)
+            if (address != null) explicit += address
+            else domainLookupHosts(rule)?.let {
+                domains[rule] = it
+                siteNames += normalizeRuleInput(rule)
+            } ?: unresolved.add(rule)
         }
 
         // Если поместится не всё, вписанное руками важнее готовых списков и категорий GeoSite.
@@ -285,7 +301,6 @@ object BypassRoutes {
         for ((rule, names) in ordered) {
             val found = names.flatMapTo(linkedSetOf<Ipv4Cidr>()) { resolveCache["$goDnsArg|$it"]?.second.orEmpty() }
             explicit += found
-            if (found.isNotEmpty()) sites += rule to found
             if (found.isEmpty()) {
                 if (names.none { it in pending }) unresolved += rule
             } else if (resolvedPreview.size < 4) {
@@ -294,7 +309,7 @@ object BypassRoutes {
         }
 
         val silent = hosts.any { host -> "$goDnsArg|$host".let { it in unanswered && resolveCache[it] == null } }
-        return Collected(explicit, geo, unresolved, geoErrors, resolvedPreview, pending.size, sites, silent)
+        return Collected(explicit, geo, unresolved, geoErrors, resolvedPreview, pending.size, siteNames, silent)
     }
 
     /**
@@ -401,7 +416,7 @@ object BypassRoutes {
                 native, protectedIps.mapNotNull(::parseCidr))
             Collected(direct.explicit, direct.geo, direct.unresolved + tunnel?.unresolved.orEmpty(),
                 direct.geoErrors + tunnel?.geoErrors.orEmpty(), direct.resolvedPreview,
-                direct.pending + (tunnel?.pending ?: 0), direct.sites).result(plan)
+                direct.pending + (tunnel?.pending ?: 0), direct.names).result(plan)
         }
 
     /** «1.2.3.4-1.2.3.9» → подсети; всё остальное без изменений. */

@@ -70,6 +70,7 @@ class RawTunVpnService : VpnService() {
         val builder = Builder()
         var excluded = emptyList<Ipv4Cidr>()
         var bypass = BypassRoutes.Applied(null)
+        val direct: List<String>
         runCatching {
             builder.setSession("MRTT")
             diag("Builder.setSession OK")
@@ -110,6 +111,7 @@ class RawTunVpnService : VpnService() {
             val (raw, plan) = localRoutes(dnsServers)
             bypass = BypassRoutes.Applied(raw)
             excluded = plan.excluded.take(excludeLimit)
+            direct = plan.direct
             (listOf(plan.allowedIps.ifBlank { "0.0.0.0/0" }) + plan.kept).joinToString(", ")
         } else {
             require(routing.length <= 32_768) { "Недопустимый размер App routing" }
@@ -130,6 +132,7 @@ class RawTunVpnService : VpnService() {
             val plan = BypassRoutes.panelRoutes(rule, applicationContext, dnsServers)
             plan?.problems()?.let { diag("Правила маршрутов сервера применены не полностью: $it", isError = true) }
             excluded = plan?.excluded.orEmpty().take(excludeLimit)
+            direct = plan?.direct.orEmpty()
             if (plan == null) "0.0.0.0/0" else (listOf(plan.allowedIps) + plan.kept).joinToString(", ")
         }
         for (route in routes.split(',').map(String::trim)) {
@@ -168,6 +171,10 @@ class RawTunVpnService : VpnService() {
         }
         tunFd = pfd
         appliedBypass.value = bypass
+        runCatching { BypassRoutes.saveDirect(applicationContext, direct) }.onFailure {
+            BypassRoutes.directFile(applicationContext).delete()
+            diag("Список обхода для ядра не сохранён: ${it.message}", isError = true)
+        }
         runCatching { previousTun?.close() }
         diag("Raw TUN established OK: fd=${pfd.fd} ip=$ip mtu=$mtu")
         Log.i(TAG, "Raw TUN established fd=${pfd.fd} ip=$ip mtu=$mtu")
@@ -200,7 +207,6 @@ class RawTunVpnService : VpnService() {
         diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} native=${result.excluded.size} truncated=${result.truncated} pending=${result.pending} unresolved=${result.unresolved.size} ${result.unresolved.take(10)} geoErrors=${result.geoErrors}")
         if (result.truncated) {
             Log.w(TAG, "Bypass routes truncated (excludes=${result.excludeCount})")
-            diag("Не поместилось сайтов: ${result.dropped.size} ${result.dropped.take(10)}", isError = true)
         }
         return raw to result
     }

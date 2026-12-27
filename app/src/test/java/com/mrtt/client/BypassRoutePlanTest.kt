@@ -140,15 +140,9 @@ class BypassRoutePlanTest {
     }
 
     @Test
-    fun sitesThatDidNotFitAreNamed() {
-        val sites = scattered.mapIndexed { index, address -> "site$index.example" to listOf(address) }
-        val plan = BypassRoutes.planRoutes(scattered, emptyList(), native = false)
-        val dropped = BypassRoutes.droppedRules(scattered, sites, plan)
-        assertEquals(sites.drop(plan.applied).map { it.first }, dropped)
-        val text = BypassRoutes.BuildResult("", plan.applied, emptyList(), true, dropped = dropped).problems().orEmpty()
-        assertTrue(text, "${dropped.size}" in text && dropped.first() in text)
-        val whole = BypassRoutes.planRoutes(scattered, emptyList(), native = true)
-        assertTrue(BypassRoutes.droppedRules(scattered, sites, whole).isEmpty())
+    fun coreGetsTheWholeList() {
+        val lines = BypassRoutes.directLines(scattered + scattered.first(), listOf("*.Site.example", "a.example", "*.ru", "bad/name", "a.example"))
+        assertEquals(scattered.map { it.toString() } + listOf("*.site.example", "a.example", "*.ru"), lines)
     }
 
     @Test

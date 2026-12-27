@@ -809,7 +809,7 @@ fun ExceptionsTab() {
                                         append(" ⚠ до ${BypassRoutes.MAX_RULES} сайтов")
                                     }
                                     if (bypassBuild?.truncated == true) {
-                                        append(" ⚠ не всё поместилось")
+                                        append(" ⚠ список не применён")
                                     }
                                 }
                                 val summary = when (result.scope) {
