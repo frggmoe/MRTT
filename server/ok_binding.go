@@ -29,8 +29,6 @@ type cachedOKToken struct {
 	expires time.Time
 }
 
-var errCallsRefused = errors.New("provider call refused")
-
 type okBindingError struct {
 	stage string
 	err   error
