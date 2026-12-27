@@ -109,7 +109,9 @@ fun ExceptionsTab() {
     var showSystemApps by remember { mutableStateOf(false) }
 
     val isWhitelist by settingsStore.isWhitelist.collectAsStateWithLifecycle(initialValue = false)
-    val savedBypass by settingsStore.bypassRoutes.collectAsStateWithLifecycle(initialValue = "")
+    // null — настройки ещё не прочитаны: показывать и менять список рано.
+    val storedBypass by settingsStore.bypassRoutes.collectAsStateWithLifecycle<String?>(initialValue = null)
+    val savedBypass = storedBypass.orEmpty()
     val appliedBypass by RawTunVpnService.appliedBypass.collectAsStateWithLifecycle()
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle(initialValue = false)
     // Список бывает на десятки тысяч строк, поэтому разбирается не на главном потоке.
@@ -119,7 +121,7 @@ fun ExceptionsTab() {
         }
     }
     val bypassRules = parsedBypass?.second.orEmpty()
-    val bypassReady = parsedBypass?.first == savedBypass
+    val bypassReady = storedBypass != null && parsedBypass?.first == savedBypass
     val addressRules = remember(bypassRules) { bypassRules.count { BypassRoutes.isAddressRule(it) } }
     var showReadyLists by remember { mutableStateOf(false) }
     var newRule by remember { mutableStateOf("") }
@@ -158,8 +160,9 @@ fun ExceptionsTab() {
     }
 
     fun addBypassRule() {
-        val rule = newRule.trim()
-        if (rule.isEmpty() || bypassBusy || !bypassReady) return
+        if (bypassBusy || !bypassReady) return
+        // В том же виде, в каком список читается: иначе https://site.ru/ и site.ru — два правила.
+        val rule = BypassRoutes.parseRules(newRule).firstOrNull() ?: return
         if (bypassRules.any { it.equals(rule, ignoreCase = true) }) {
             bypassHint = "Уже в списке"
             newRule = ""

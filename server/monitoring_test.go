@@ -67,3 +67,28 @@ func TestMonitoringNeedsTheAdminToken(t *testing.T) {
 		}
 	}
 }
+
+// The admin API answers while the start is still setting up NAT.
+func TestMonitoringDuringStart(t *testing.T) {
+	setAdminAPIToken("monitoring-test")
+	defer setAdminAPIToken("")
+	defer natType.Store(natType.Load())
+	stored := make(chan struct{})
+	go func() {
+		defer close(stored)
+		for range 100 {
+			natType.Store("test NAT")
+		}
+	}()
+	for range 10 {
+		request := httptest.NewRequest(http.MethodGet, "/admin/monitoring", nil)
+		request.RemoteAddr = "192.0.2.78:1000"
+		request.Header.Set("Authorization", "Bearer monitoring-test")
+		answer := httptest.NewRecorder()
+		handleAdminMonitoring(answer, request)
+		if answer.Code != http.StatusOK {
+			t.Fatal(answer.Code)
+		}
+	}
+	<-stored
+}

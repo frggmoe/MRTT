@@ -40,12 +40,12 @@ func setupRawNAT(rawIface string) error {
 			return err
 		}
 		setupRawMSSClamping()
-		natType = "MASQUERADE iptables ✅"
+		natType.Store("MASQUERADE iptables ✅")
 	case commandExists("nft"):
 		if err := setupRawNFT(rawIface, extIface); err != nil {
 			return err
 		}
-		natType = "MASQUERADE nft ✅"
+		natType.Store("MASQUERADE nft ✅")
 	default:
 		return fmt.Errorf("нет iptables/nft для NAT raw-интерфейса")
 	}

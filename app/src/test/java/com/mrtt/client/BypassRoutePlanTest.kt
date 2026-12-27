@@ -146,6 +146,14 @@ class BypassRoutePlanTest {
     }
 
     @Test
+    fun linksBecomePlainRules() {
+        for (link in listOf("https://site.example/", "HTTP://user@site.example:8080/path?q=a:b", "https://site.example?x", "site.example/path", "site.example.")) {
+            assertEquals(link, listOf("site.example"), BypassRoutes.parseRules("site.example\n$link"))
+        }
+        assertEquals(listOf("192.0.2.0/24"), BypassRoutes.parseRules("192.0.2.0/24"))
+    }
+
+    @Test
     fun changedListAsksToReconnect() {
         fun note(saved: String, applied: BypassRoutes.Applied?) = BypassRoutes.connectionNote(saved, applied)
         assertEquals(null, note("a.example", null))

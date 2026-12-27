@@ -203,9 +203,8 @@ object BypassRoutes {
         var s = raw.trim()
         if (s.isEmpty()) return s
         if (s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)) {
-            s = runCatching {
-                android.net.Uri.parse(s).host?.trim().orEmpty()
-            }.getOrDefault("")
+            s = s.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+                .substringAfterLast('@').substringBefore(':').trim()
             if (s.isEmpty()) return raw.trim()
         } else if ('/' in s && parseCidr(s) == null) {
             s = s.substringBefore('/').trim()

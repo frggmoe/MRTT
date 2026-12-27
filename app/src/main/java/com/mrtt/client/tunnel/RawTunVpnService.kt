@@ -18,6 +18,10 @@ class RawTunVpnService : VpnService() {
     @Volatile
     private var tunFd: ParcelFileDescriptor? = null
 
+    /** Сколько раз TUN закрывали: отзыв VPN или остановка могут прийти, пока строится новый. */
+    @Volatile
+    private var closes = 0
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -55,8 +59,9 @@ class RawTunVpnService : VpnService() {
         // Исключения через excludeRoute система принимает не все на любой прошивке:
         // при отказе строим заново с меньшим числом.
         var excludeLimit = Int.MAX_VALUE
+        val closesBefore = closes
         while (true) try {
-            return establishOnce(ip, dnsCsv, mtu, routing, excludeLimit)
+            return establishOnce(ip, dnsCsv, mtu, routing, excludeLimit, closesBefore)
         } catch (e: ExcludesRefused) {
             if (e.count <= 256) throw IllegalStateException("Android не применил маршруты обхода", e.cause)
             excludeLimit = e.count / 2
@@ -66,7 +71,7 @@ class RawTunVpnService : VpnService() {
 
     private class ExcludesRefused(val count: Int, cause: Throwable?) : Exception(cause)
 
-    private suspend fun establishOnce(ip: String, dnsCsv: String, mtu: Int, routing: String, excludeLimit: Int): ParcelFileDescriptor {
+    private suspend fun establishOnce(ip: String, dnsCsv: String, mtu: Int, routing: String, excludeLimit: Int, closesBefore: Int): ParcelFileDescriptor {
         val builder = Builder()
         var excluded = emptyList<Ipv4Cidr>()
         var bypass = BypassRoutes.Applied(null)
@@ -169,8 +174,18 @@ class RawTunVpnService : VpnService() {
             diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
             error("android: VpnService.Builder.establish() failed")
         }
-        tunFd = pfd
-        appliedBypass.value = bypass
+        val published = synchronized(this) {
+            (closes == closesBefore).also {
+                if (it) {
+                    tunFd = pfd
+                    appliedBypass.value = bypass
+                }
+            }
+        }
+        if (!published) {
+            runCatching { pfd.close() }
+            error("VPN отключён во время подключения")
+        }
         runCatching { BypassRoutes.saveDirect(applicationContext, direct) }.onFailure {
             BypassRoutes.directFile(applicationContext).delete()
             diag("Список обхода для ядра не сохранён: ${it.message}", isError = true)
@@ -255,7 +270,9 @@ class RawTunVpnService : VpnService() {
         false
     }
 
+    @Synchronized
     fun closeTun() {
+        closes++
         runCatching { tunFd?.close() }
         tunFd = null
         appliedBypass.value = null
