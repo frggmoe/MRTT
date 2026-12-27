@@ -14,7 +14,6 @@ import (
 )
 
 var errCallsGone = errors.New("provider call no longer exists")
-var errCallsRefused = errors.New("provider refused operation")
 var errMAXAuthorize = errors.New("MAX authorization failed")
 var errMAXStartCall = errors.New("MAX call creation failed")
 var errMAXReadTURN = errors.New("MAX TURN parameters unavailable")
@@ -147,7 +146,7 @@ func (p *accountBindingProvider) postProviderForm(ctx context.Context, endpoint,
 			if len(refusal.Message) > 120 {
 				refusal.Message = refusal.Message[:120]
 			}
-			return nil, fmt.Errorf("Calls %s: %w (%s %s)", method, errCallsRefused, code, refusal.Message)
+			return nil, fmt.Errorf("Calls %s: provider refused operation (%s %s)", method, code, refusal.Message)
 		}
 	}
 	return out, nil
