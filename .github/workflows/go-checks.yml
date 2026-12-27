@@ -59,3 +59,37 @@ jobs:
       - name: Check deployment scripts
         if: ${{ !cancelled() && matrix.name == 'server' }}
         run: for script in app/src/main/assets/*.sh; do bash -n "$script"; done
+
+  memory:
+    name: Memory and speed of sessions against stable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: go_client/go.sum
+
+      - name: Measure
+        run: |
+          git worktree add -q "$RUNNER_TEMP/stable" origin/stable
+          cp go_client/session_bench_test.go "$RUNNER_TEMP/stable/go_client/"
+          (cd "$RUNNER_TEMP/stable/go_client" && go test -c -ldflags=-checklinkname=0 -o "$RUNNER_TEMP/old.test" .)
+          (cd go_client && go test -c -ldflags=-checklinkname=0 -o "$RUNNER_TEMP/new.test" .)
+          for round in 1 2; do
+            for sessions in 9 100; do
+              for transport in udp tcp; do
+                for version in old new; do
+                  MRTT_BENCH_SESSIONS=$sessions MRTT_BENCH_TRANSPORT=$transport \
+                    "$RUNNER_TEMP/$version.test" -test.run '^TestSessionBench$' -test.count=1 > out.txt || { cat out.txt; exit 1; }
+                  grep '^BENCH' out.txt | sed "s/^BENCH/$version/"
+                done
+              done
+            done
+          done

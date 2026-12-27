@@ -25,7 +25,9 @@ const (
 	workerSendBuf      = 128
 	sessionReadTimeout = 30 * time.Minute // Increased from 60s to 30min
 	readBufSize        = 1600
+	sessionReadSize    = 2000
 	socketBufSize      = 625 * 1024
+	turnPollInterval   = 10 * time.Second
 	keepaliveByte      = 0xFF // keepalive marker (DTLS-level или прямой obfs-кадр)
 	// keepaliveInterval и режим экрана — в liveness.go.
 	// keepaliveMinSize/keepaliveMaxSize: keepalive-пакет теперь не
@@ -65,36 +67,30 @@ var obfsWirePool = sync.Pool{New: func() any {
 }}
 
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
-	buf := obfsWirePool.Get().(*[]byte)
-	defer obfsWirePool.Put(buf)
-	need := len(b) + obfsMaxOverhead
-	if cap(*buf) < need {
-		*buf = make([]byte, need)
-	}
-	wire := (*buf)[:need]
 	for {
-		n, _, err := c.relay.ReadFrom(wire)
+		buf, err := nextRelayPacket(c.relay)
 		if err != nil {
 			return 0, err
 		}
-		if !obfsIsRTPPacket(wire[:n]) {
-			continue
+		n, ok := c.open(*buf, b)
+		obfsWirePool.Put(buf)
+		if ok {
+			return n, nil
 		}
-		var m int
-		var unwrapErr error
-		if c.sessionIn == nil {
-			m, unwrapErr = obfsUnwrapPacket(c.wrapKey, wire[:n], b)
-		} else {
-			m, unwrapErr = openObfsPacketWithPadding(c.sessionIn, wire[:n], b, c.concealedPadding)
-		}
-		if unwrapErr != nil {
-			continue
-		}
-		if !c.replay.accept(wire[:n], c.writeState, c.cfg.Unified) {
-			continue
-		}
-		return m, nil
 	}
+}
+
+func (c *obfsDirectConn) open(wire, b []byte) (n int, ok bool) {
+	if !obfsIsRTPPacket(wire) {
+		return 0, false
+	}
+	var err error
+	if c.sessionIn == nil {
+		n, err = obfsUnwrapPacket(c.wrapKey, wire, b)
+	} else {
+		n, err = openObfsPacketWithPadding(c.sessionIn, wire, b, c.concealedPadding)
+	}
+	return n, err == nil && c.replay.accept(wire, c.writeState, c.cfg.Unified)
 }
 
 func (c *obfsDirectConn) Write(b []byte) (int, error) {
@@ -171,12 +167,9 @@ func RunSession(
 	allocateGate <-chan time.Time,
 	onConfigDone func(bool),
 ) (bool, error) {
-	var sessionWg, relayWg sync.WaitGroup
+	var sessionWg sync.WaitGroup
 	defer sessionWg.Wait()
-	defer relayWg.Wait()
 	configDelivered := false
-	var firstWrapUp uint32
-	var firstWrapDown uint32
 	var firstWireWrite uint32
 	var firstWireRead uint32
 
@@ -226,9 +219,13 @@ func RunSession(
 	})
 	defer stopAllocation()
 
-	if err = tc.Listen(); err != nil {
-		return false, fmt.Errorf("TURN Listen: %w", err)
-	}
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+	link := newRelayLink(turnConn, tc)
+	sessionWg.Go(func() {
+		defer sessCancel()
+		link.run()
+	})
 
 	// Глобальный rate-limit на сам момент TURN Allocate (не только на старт
 	// горутины воркера, см. workerDelay в group.go) — не более одной новой
@@ -264,31 +261,40 @@ func RunSession(
 		}
 		return false, fmt.Errorf("TURN Allocate: %w", err)
 	}
-	defer relay.Close()
+	releaseRelay := func() {
+		// The release is a packet too: a stalled TCP stream must not hold it.
+		_ = turnConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		_ = relay.Close()
+	}
+	defer releaseRelay()
 
 	// Reset error count on successful allocation
 	getStreamCache(creds.CacheStreamID).errorCount.Store(0)
 
 	log.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())
 
-	sessCtx, sessCancel := context.WithCancel(ctx)
-	defer sessCancel()
+	link.PacketConn = relay
 
-	// Keepalive goroutine (TURN binding request)
-	sessionWg.Add(1)
-	go func() {
-		defer sessionWg.Done()
-		t := time.NewTicker(10 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-sessCtx.Done():
-				return
-			case <-t.C:
-				tc.SendBindingRequest()
-			}
+	// Keepalive (TURN binding request). A timer: a goroutine of its own would
+	// sleep in every session.
+	var poll *time.Timer
+	poll = time.AfterFunc(time.Hour, func() {
+		_, _ = tc.SendBindingRequest()
+		if sessCtx.Err() == nil {
+			poll.Reset(turnPollInterval)
 		}
-	}()
+	})
+	defer poll.Stop()
+	poll.Reset(turnPollInterval)
+
+	// While the session is being set up nothing has to be said to the server:
+	// release whoever waits for the TURN server or for a stalled socket.
+	abortSetup := func() {
+		_ = turnConn.SetWriteDeadline(time.Now())
+		tc.Close()
+	}
+	stopSetup := context.AfterFunc(sessCtx, abortSetup)
+	defer stopSetup()
 
 	useWrap := len(tp.WrapKey) == wrapKeyLen
 
@@ -305,7 +311,7 @@ func RunSession(
 			return false, fmt.Errorf("RTP-obfs state: %w", obfsErr)
 		}
 		wrapped := &obfsDirectConn{
-			relay:      relay,
+			relay:      link,
 			peer:       peer,
 			wrapKey:    tp.WrapKey,
 			cfg:        obfsCfg,
@@ -318,102 +324,10 @@ func RunSession(
 		log.Printf("[ВОРКЕР #%d] [ПРЯМОЙ] Без DTLS, только RTP-obfs AEAD ✓", sessionID)
 	} else {
 		// ─── Классический режим: DTLS поверх RTP-obfs (обратная совместимость) ───
-		pipeA, pipeB := dtlsPipe()
-		defer pipeA.Close()
-		defer pipeB.Close()
-
-		var dtlsObfsCfg *ObfsConfig
-		var obfsWriteState *ObfsState
-		if useWrap {
-			dtlsObfsCfg, err = NewObfsConfig(tp.ObfsMode)
-			if err != nil {
-				return false, fmt.Errorf("RTP-obfs config: %w", err)
-			}
-			obfsWriteState, err = NewObfsState()
-			if err != nil {
-				return false, fmt.Errorf("RTP-obfs state: %w", err)
-			}
+		packets, err := newDTLSRelayConn(link, peer, tp, sessionID)
+		if err != nil {
+			return false, err
 		}
-
-		relayWg.Add(2)
-		// Keep the DTLS bridge alive through the RAW disconnect handshake.
-		defer func() {
-			_ = pipeA.Close()
-			_ = relay.SetReadDeadline(time.Now())
-		}()
-
-		// relay → pipeA (UNWRAP: strip RTP header + decrypt)
-		go func() {
-			defer relayWg.Done()
-			defer sessCancel()
-			// Max incoming: RTP header (12) + AEAD tag (16) + padding.
-			readBufLen := readBufSize + obfsMaxOverhead
-			buf := make([]byte, readBufLen)
-			plain := make([]byte, readBufSize)
-			var replay mediaReplay
-			for {
-				n, _, readErr := relay.ReadFrom(buf)
-				if readErr != nil {
-					return
-				}
-				payload := buf[:n]
-				if useWrap {
-					if !obfsIsRTPPacket(payload) {
-						log.Printf("[СЕССИЯ #%d] OBFS unwrap: unexpected packet (n=%d)", sessionID, n)
-						continue
-					}
-					m, wrapErr := obfsUnwrapPacket(tp.WrapKey, payload, plain)
-					if wrapErr != nil {
-						log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
-						continue
-					}
-					if !replay.accept(payload, obfsWriteState, dtlsObfsCfg.Unified) {
-						continue
-					}
-					payload = plain[:m]
-				}
-				if atomic.CompareAndSwapUint32(&firstWrapUp, 0, 1) {
-					log.Printf("[СЕССИЯ #%d] [ДЕБАГ] Успешно расшифрован/получен ПЕРВЫЙ пакет от TURN Relay (%d байт)", sessionID, len(payload))
-				}
-				if _, writeErr := pipeA.WriteTo(payload, peer); writeErr != nil {
-					return
-				}
-			}
-		}()
-
-		// pipeA → relay (WRAP: add RTP header + encrypt)
-		go func() {
-			defer relayWg.Done()
-			// Nobody reads the queue after this; a full one would hold the
-			// DTLS close_notify forever.
-			defer pipeA.Close()
-			defer sessCancel()
-			b := make([]byte, readBufSize)
-			wire := make([]byte, readBufSize+obfsMaxOverhead)
-			for {
-				n, _, readErr := pipeA.ReadFrom(b)
-				if readErr != nil {
-					return
-				}
-				out := b[:n]
-				if useWrap {
-					if dtlsObfsCfg != nil && obfsWriteState != nil {
-						wrapped, wrapErr := obfsWrapPacketTo(tp.WrapKey, out, dtlsObfsCfg, obfsWriteState, wire)
-						if wrapErr != nil {
-							log.Printf("[СЕССИЯ #%d] OBFS wrap: %v", sessionID, wrapErr)
-							return
-						}
-						out = wrapped
-					}
-				}
-				if atomic.CompareAndSwapUint32(&firstWrapDown, 0, 1) {
-					log.Printf("[СЕССИЯ #%d] [ДЕБАГ] Успешно зашифрован/отправлен ПЕРВЫЙ пакет на TURN Relay (%d байт)", sessionID, len(out))
-				}
-				if _, writeErr := relay.WriteTo(out, peer); writeErr != nil {
-					return
-				}
-			}
-		}()
 
 		// DTLS с поддержкой Connection ID (без SNI)
 		cert, err := selfsign.GenerateSelfSigned()
@@ -438,10 +352,11 @@ func RunSession(
 			FlightInterval:        dtlsFlightInterval,
 			// The default window of 64 drops packets that a relay delivers late.
 			ReplayProtectionWindow: 1024,
+			LoggerFactory:          &NullLoggerFactory{},
 			// No ServerName (SNI) — less detectable by DPI
 		}
 
-		dtlsConn, err := dtls.Client(pipeB, peer, dtlsCfg)
+		dtlsConn, err := dtls.Client(packets, peer, dtlsCfg)
 		if err != nil {
 			<-handshakeSem
 			return false, fmt.Errorf("DTLS клиент: %w", err)
@@ -449,7 +364,12 @@ func RunSession(
 
 		hctx, hcancel := context.WithTimeout(sessCtx, dtlsHandshakeTimeout)
 		log.Printf("[ВОРКЕР #%d] [DTLS] Рукопожатие (Handshake)...", sessionID)
+		stopHandshake := context.AfterFunc(hctx, abortSetup)
 		err = dtlsConn.HandshakeContext(hctx)
+		stopHandshake()
+		if hctx.Err() != nil {
+			err = hctx.Err()
+		}
 		hcancel()
 		<-handshakeSem // RELEASE SEMAPHORE IMMEDIATELY AFTER HANDSHAKE
 
@@ -468,8 +388,13 @@ func RunSession(
 	}
 	defer activeConn.Close()
 
+	// From here on the end of the session leaves time for a goodbye.
+	if !stopSetup() {
+		return false, sessCtx.Err()
+	}
 	deadlineApplied := make(chan struct{})
 	stopConn := context.AfterFunc(sessCtx, func() {
+		_ = turnConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 		_ = activeConn.SetDeadline(time.Now())
 		close(deadlineApplied)
 	})
@@ -489,6 +414,7 @@ func RunSession(
 				if !stopConn() {
 					<-deadlineApplied
 				}
+				_ = turnConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 				closeRawWorker(activeConn, deviceID)
 			}
 			return false, err
@@ -543,6 +469,7 @@ func RunSession(
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{
 		ID:     sessionID,
+		queued: &d.queued,
 		SendCh: make(chan []byte, workerSendBuf),
 		PrioCh: make(chan []byte, prioBuf),
 	}
@@ -552,58 +479,10 @@ func RunSession(
 
 	// Proxy activeConn ↔ Dispatcher
 	var proxyWg sync.WaitGroup
-	proxyWg.Add(3) // +1 for keepalive goroutine
+	proxyWg.Add(2)
 	sessionErrCh := make(chan error, 1)
 
-	// Keepalive: prevents TURN allocation timeout and idle disconnect.
-	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,
-	// конкурирующая за conn с основным Writer'ом ниже) — кладётся в
-	// slot.PrioCh неблокирующе, тем же путём, что и мелкие ACK-пакеты, и
-	// уходит через единственную writer-горутину.
 	liveness := newSessionLiveness(time.Now())
-	go func() {
-		defer proxyWg.Done()
-		t := time.NewTicker(livenessTick)
-		defer t.Stop()
-
-		didBytes := make([]byte, 16)
-		copy(didBytes, deviceID)
-		planner := newLivenessPlanner(liveness, time.Now())
-
-		for {
-			select {
-			case <-sessCtx.Done():
-				return
-			case now := <-t.C:
-				st := planner.step(now, lowPowerMode.Load())
-				slot.suspect.Store(st.suspect)
-				if st.dead {
-					log.Printf("[ВОРКЕР #%d] Сервер не отвечает %d с — поток мёртв, переподключаем", sessionID, int(st.silent.Seconds()))
-					select {
-					case sessionErrCh <- fmt.Errorf("поток не отвечает %d с", int(st.silent.Seconds())):
-					default:
-					}
-					sessCancel()
-					return
-				}
-				if !st.sendKeepalive {
-					continue
-				}
-				size := keepaliveMinSize + rand.Intn(keepaliveMaxSize)
-				pkt := getPktBuf(size)
-				pkt[0] = keepaliveByte
-				copy(pkt[1:17], didBytes)
-				for i := 17; i < size; i++ {
-					pkt[i] = keepaliveByte
-				}
-				select {
-				case slot.PrioCh <- pkt:
-				default:
-					putPktBuf(pkt)
-				}
-			}
-		}
-	}()
 
 	// Writer: dispatcher → activeConn. PrioCh (мелкие пакеты/ACK) всегда
 	// проверяется первым, минуя SendCh с обычными данными — иначе ACK может
@@ -611,25 +490,6 @@ func RunSession(
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
-		defer func() {
-			for {
-				select {
-				case p := <-slot.PrioCh:
-					putPktBuf(p)
-				default:
-					goto drainSend
-				}
-			}
-		drainSend:
-			for {
-				select {
-				case p := <-slot.SendCh:
-					putPktBuf(p)
-				default:
-					return
-				}
-			}
-		}()
 		for {
 			var pkt []byte
 			var ok bool
@@ -641,6 +501,7 @@ func RunSession(
 					return
 				case pkt, ok = <-slot.PrioCh:
 				case pkt, ok = <-slot.SendCh:
+					d.queued.Add(-1)
 				}
 			}
 			if !ok {
@@ -677,7 +538,8 @@ func RunSession(
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
-		b := make([]byte, 2000)
+		b := getPktBuf(sessionReadSize)
+		defer func() { putPktBuf(b) }()
 		for {
 			_ = activeConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
 			if sessCtx.Err() != nil {
@@ -717,12 +579,10 @@ func RunSession(
 				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Получен ПЕРВЫЙ пакет из соединения (%d байт)", sessionID, n)
 			}
 
-			pkt := getPktBuf(n)
-			copy(pkt, b[:n])
 			select {
-			case d.ReturnCh <- pkt:
+			case d.ReturnCh <- b[:n]:
+				b = getPktBuf(sessionReadSize)
 			case <-sessCtx.Done():
-				putPktBuf(pkt)
 				return
 			default:
 				// ReturnCh полон — пакет дропается, но эта горутина не
@@ -735,27 +595,27 @@ func RunSession(
 				// UDP-сокета ОС и терялись там, а не здесь. Один раз
 				// заполнившийся канал убивал весь дальнейший приём для этого
 				// воркера — select должен быть неблокирующим.
-				putPktBuf(pkt)
 			}
 		}
 	}()
 
 	// Closing the relay below takes up to a second: a worker that has ended must
 	// not collect packets that nobody will send.
-	<-sessCtx.Done()
+	superviseWorker(sessCtx, sessCancel, slot, liveness, deviceID, sessionErrCh)
 	d.Unregister(slot)
 	proxyWg.Wait()
+	slot.drain()
 	if !stopConn() {
 		<-deadlineApplied
 	}
 	if tp.RawMode {
+		_ = turnConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 		closeRawWorker(activeConn, deviceID)
 	}
 	sessCancel()
 	// Pion releases the allocation by sending a zero-lifetime TURN Refresh.
 	// It must run before closing the socket used to send that request.
-	_ = turnConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-	_ = relay.Close()
+	releaseRelay()
 	turnConnCloser.Close()
 	tc.Close()
 	log.Printf("[СЕССИЯ #%d] Завершена", sessionID)
@@ -765,6 +625,53 @@ func RunSession(
 	default:
 	}
 	return configDelivered, nil
+}
+
+// superviseWorker следит за живым потоком, пока сессия не закончится: раз в секунду решает,
+// пора ли послать keepalive и отвечает ли ещё сервер.
+//
+// Keepalive не пишется в соединение отсюда (это была бы вторая горутина, конкурирующая за
+// него с Writer'ом) — он кладётся в PrioCh неблокирующе, тем же путём, что и мелкие ACK.
+func superviseWorker(ctx context.Context, stop context.CancelFunc, slot *WorkerSlot, liveness *sessionLiveness,
+	deviceID string, failed chan<- error) {
+	t := time.NewTicker(livenessTick)
+	defer t.Stop()
+	planner := newLivenessPlanner(liveness, time.Now())
+	for {
+		var now time.Time
+		select {
+		case <-ctx.Done():
+			return
+		case now = <-t.C:
+		}
+		st := planner.step(now, lowPowerMode.Load())
+		slot.suspect.Store(st.suspect)
+		if st.dead {
+			log.Printf("[ВОРКЕР #%d] Сервер не отвечает %d с — поток мёртв, переподключаем", slot.ID, int(st.silent.Seconds()))
+			select {
+			case failed <- fmt.Errorf("поток не отвечает %d с", int(st.silent.Seconds())):
+			default:
+			}
+			stop()
+			return
+		}
+		if !st.sendKeepalive {
+			continue
+		}
+		size := keepaliveMinSize + rand.Intn(keepaliveMaxSize)
+		pkt := getPktBuf(size)
+		pkt[0] = keepaliveByte
+		clear(pkt[1:17])
+		copy(pkt[1:17], deviceID)
+		for i := 17; i < size; i++ {
+			pkt[i] = keepaliveByte
+		}
+		select {
+		case slot.PrioCh <- pkt:
+		default:
+			putPktBuf(pkt)
+		}
+	}
 }
 
 // closeRawWorker прощается с сервером. Пакет может потеряться, поэтому без ответа
@@ -863,15 +770,15 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 	})
 	defer stop()
 
-	if err = tc.Listen(); err != nil {
-		return 0, err
-	}
+	link := newRelayLink(turnConn, tc)
+	go link.run()
 
 	relay, err := tc.Allocate()
 	if err != nil {
 		return 0, err
 	}
 	defer relay.Close()
+	link.PacketConn = relay
 
 	if tp.NativeSRTP == "wrap" {
 		cfg, err := NewObfsConfig(tp.ObfsMode)
@@ -882,7 +789,7 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 		if err != nil {
 			return 0, err
 		}
-		conn := &obfsDirectConn{relay: relay, peer: peer, wrapKey: tp.WrapKey, cfg: cfg, writeState: state}
+		conn := &obfsDirectConn{relay: link, peer: peer, wrapKey: tp.WrapKey, cfg: cfg, writeState: state}
 		if err := conn.handshakeFreshWrap(ctx); err != nil {
 			return 0, err
 		}
@@ -892,83 +799,10 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 		return time.Since(startPing).Milliseconds(), nil
 	}
 
-	pipeA, pipeB := dtlsPipe()
-	defer pipeA.Close()
-	defer pipeB.Close()
-
-	sessCtx, sessCancel := context.WithCancel(ctx)
-	defer sessCancel()
-
-	var relayWg sync.WaitGroup
-	relayWg.Add(2)
-
-	useWrap := len(tp.WrapKey) == wrapKeyLen
-	var obfsCfg *ObfsConfig
-	var obfsWriteState *ObfsState
-	if useWrap {
-		obfsCfg, err = NewObfsConfig(tp.ObfsMode)
-		if err != nil {
-			return 0, fmt.Errorf("RTP-obfs config: %w", err)
-		}
-		obfsWriteState, err = NewObfsState()
-		if err != nil {
-			return 0, fmt.Errorf("RTP-obfs state: %w", err)
-		}
+	packets, err := newDTLSRelayConn(link, peer, tp, 0)
+	if err != nil {
+		return 0, err
 	}
-
-	// relay → pipeA
-	go func() {
-		defer relayWg.Done()
-		defer sessCancel()
-		buf := make([]byte, readBufSize+obfsMaxOverhead)
-		plain := make([]byte, readBufSize)
-		var replay mediaReplay
-		for {
-			n, _, err := relay.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			payload := buf[:n]
-			if useWrap {
-				if !obfsIsRTPPacket(payload) {
-					continue
-				}
-				m, err := obfsUnwrapPacket(tp.WrapKey, payload, plain)
-				if err != nil {
-					continue
-				}
-				if !replay.accept(payload, obfsWriteState, obfsCfg.Unified) {
-					continue
-				}
-				payload = plain[:m]
-			}
-			_, _ = pipeA.WriteTo(payload, peer)
-		}
-	}()
-
-	// pipeA → relay
-	go func() {
-		defer relayWg.Done()
-		defer pipeA.Close()
-		defer sessCancel()
-		b := make([]byte, readBufSize)
-		wire := make([]byte, readBufSize+obfsMaxOverhead)
-		for {
-			n, _, err := pipeA.ReadFrom(b)
-			if err != nil {
-				return
-			}
-			out := b[:n]
-			if useWrap {
-				wrapped, err := obfsWrapPacketTo(tp.WrapKey, out, obfsCfg, obfsWriteState, wire)
-				if err != nil {
-					return
-				}
-				out = wrapped
-			}
-			_, _ = relay.WriteTo(out, peer)
-		}
-	}()
 
 	cert, err := selfsign.GenerateSelfSigned()
 	if err != nil {
@@ -985,15 +819,16 @@ func runPingAt(ctx context.Context, tp *TurnParams, peer *net.UDPAddr, creds *Cr
 		FlightInterval:        dtlsFlightInterval,
 		// The default window of 64 drops packets that a relay delivers late.
 		ReplayProtectionWindow: 1024,
+		LoggerFactory:          &NullLoggerFactory{},
 	}
 
-	dtlsConn, err := dtls.Client(pipeB, peer, dtlsCfg)
+	dtlsConn, err := dtls.Client(packets, peer, dtlsCfg)
 	if err != nil {
 		return 0, err
 	}
 	defer dtlsConn.Close()
 
-	hctx, hcancel := context.WithTimeout(sessCtx, 15*time.Second)
+	hctx, hcancel := context.WithTimeout(ctx, 15*time.Second)
 	defer hcancel()
 
 	err = dtlsConn.HandshakeContext(hctx)

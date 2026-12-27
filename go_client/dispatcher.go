@@ -39,6 +39,13 @@ const (
 	returnChBuf = 512
 	prioBuf     = 32
 
+	// queueBudget — сколько пакетов данных ждут отправки во всех потоках вместе:
+	// полные очереди 9 потоков. Без общего предела сто потоков копили бы 25 МБ.
+	// queueFloor поток получает и сверх него, чтобы несколько вставших relay не
+	// заняли место тех, что отправляют.
+	queueBudget = 9 * workerSendBuf
+	queueFloor  = 16
+
 	// maxDwellMS — сколько максимум миллисекунд подряд пакеты одного клиента
 	// идут через один и тот же worker, даже если chunk по счётчику ещё не
 	// закончился. Подстраховка на случай, если конкретный relay начал тормозить:
@@ -84,8 +91,44 @@ type WorkerSlot struct {
 	ID     int
 	SendCh chan []byte
 	PrioCh chan []byte
+	queued *atomic.Int32 // пакеты в SendCh всех потоков, см. queueBudget; nil — без общего предела
 	// suspect — не отвечает на keepalive, хотя соседние потоки живы (liveness.go).
 	suspect atomic.Bool
+}
+
+// push ставит пакет в очередь данных потока.
+func (w *WorkerSlot) push(pkt []byte) bool {
+	if w.queued != nil && w.queued.Load() >= queueBudget && len(w.SendCh) >= queueFloor {
+		return false
+	}
+	// Счётчик растёт до отправки: Writer может забрать пакет раньше, чем мы вернёмся.
+	if w.queued != nil {
+		w.queued.Add(1)
+	}
+	select {
+	case w.SendCh <- pkt:
+		return true
+	default:
+		if w.queued != nil {
+			w.queued.Add(-1)
+		}
+		return false
+	}
+}
+
+// drain освобождает очереди потока, который снят с диспетчера и больше ничего не отправит.
+func (w *WorkerSlot) drain() {
+	for {
+		select {
+		case p := <-w.PrioCh:
+			putPktBuf(p)
+		case p := <-w.SendCh:
+			w.queued.Add(-1)
+			putPktBuf(p)
+		default:
+			return
+		}
+	}
 }
 
 // suspectLoad больше любой настоящей очереди: такой поток берут, только когда
@@ -133,6 +176,7 @@ type Dispatcher struct {
 	pinner           flowPinner // мелкие UDP-потоки → один воркер (только rawtun), см. flow_pin.go
 	mu               sync.Mutex
 	workers          []*WorkerSlot
+	queued           atomic.Int32 // см. queueBudget
 	rrIndex          int
 	rrCount          int   // сколько пакетов отправлено в текущий worker в рамках текущего chunk'а
 	lastPktTime      int64 // монотонное время последнего пакета, мс
@@ -443,8 +487,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 
 	// Пробуем текущий worker (chunk affinity)
 	w := d.workers[idx]
-	select {
-	case w.SendCh <- pkt:
+	if w.push(pkt) {
 		sent = true
 		d.rrCount++
 		if d.rrCount >= chunk {
@@ -452,22 +495,18 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 			d.rrCount = 0
 			d.chunkStartTs = now
 		}
-	default:
+	} else {
 		// Текущий worker перегружен — ищем свободный, начинаем новый chunk
 		for i := 1; i < nw; i++ {
 			altIdx := (idx + i) % nw
 			if d.workers[altIdx].suspect.Load() && !d.workers[idx].suspect.Load() {
 				continue
 			}
-			select {
-			case d.workers[altIdx].SendCh <- pkt:
+			if d.workers[altIdx].push(pkt) {
 				sent = true
 				d.rrIndex = altIdx
 				d.rrCount = 1 // первый пакет нового chunk'а уже отправлен
 				d.chunkStartTs = now
-			default:
-			}
-			if sent {
 				break
 			}
 		}

@@ -167,12 +167,7 @@ func trySendWorker(w *WorkerSlot, pkt []byte) bool {
 		return true
 	default:
 	}
-	select {
-	case w.SendCh <- pkt:
-		return true
-	default:
-		return false
-	}
+	return w.push(pkt)
 }
 
 // leastLoaded — воркер с самой короткой очередью; при равенстве новые потоки
