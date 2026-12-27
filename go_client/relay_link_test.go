@@ -175,6 +175,56 @@ func TestQueuesOfAllWorkersAreBounded(t *testing.T) {
 	}
 }
 
+func TestDrainWithoutACommonLimit(t *testing.T) {
+	w := &WorkerSlot{SendCh: make(chan []byte, 1), PrioCh: make(chan []byte, 1)}
+	if !w.push(make([]byte, 100)) || w.push(make([]byte, 100)) {
+		t.Fatal("a queue of one packet must take exactly one")
+	}
+	w.drain()
+	if len(w.SendCh) != 0 {
+		t.Fatal("the queue is not empty")
+	}
+}
+
+func TestPollEveryStopsDuringACall(t *testing.T) {
+	running, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	stop := pollEvery(time.Millisecond, func() {
+		if calls.Add(1) == 3 {
+			close(running)
+			<-release
+		}
+	})
+	select {
+	case <-running:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the poll does not repeat")
+	}
+	stop() // does not wait for the call
+	close(release)
+	time.Sleep(50 * time.Millisecond)
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("%d calls, the last ones after the stop", n)
+	}
+	for range 200 { // the stop meets the timer at any moment
+		var after atomic.Bool
+		var late atomic.Int32
+		stop := pollEvery(20*time.Microsecond, func() {
+			if after.Load() {
+				late.Add(1)
+			}
+		})
+		time.Sleep(50 * time.Microsecond)
+		stop()
+		time.Sleep(20 * time.Microsecond)
+		after.Store(true)
+		time.Sleep(200 * time.Microsecond)
+		if late.Load() > 1 { // a call may have been on its way
+			t.Fatalf("%d calls after the stop", late.Load())
+		}
+	}
+}
+
 func TestSessionsCarryTrafficAndEndWithTheirRelay(t *testing.T) {
 	for _, transport := range []string{"udp", "tcp"} {
 		t.Run(transport, func(t *testing.T) {

@@ -277,15 +277,7 @@ func RunSession(
 
 	// Keepalive (TURN binding request). A timer: a goroutine of its own would
 	// sleep in every session.
-	var poll *time.Timer
-	poll = time.AfterFunc(time.Hour, func() {
-		_, _ = tc.SendBindingRequest()
-		if sessCtx.Err() == nil {
-			poll.Reset(turnPollInterval)
-		}
-	})
-	defer poll.Stop()
-	poll.Reset(turnPollInterval)
+	defer pollEvery(turnPollInterval, func() { _, _ = tc.SendBindingRequest() })()
 
 	// While the session is being set up nothing has to be said to the server:
 	// release whoever waits for the TURN server or for a stalled socket.
@@ -625,6 +617,36 @@ func RunSession(
 	default:
 	}
 	return configDelivered, nil
+}
+
+// pollEvery calls f again and again, the interval after each call has ended.
+// Once stop returns, no further call begins; one that is running is not awaited.
+func pollEvery(interval time.Duration, f func()) (stop func()) {
+	var mu sync.Mutex
+	var stopped bool
+	var timer *time.Timer
+	mu.Lock()
+	defer mu.Unlock()
+	timer = time.AfterFunc(interval, func() {
+		mu.Lock()
+		ended := stopped
+		mu.Unlock()
+		if ended {
+			return
+		}
+		f()
+		mu.Lock()
+		defer mu.Unlock()
+		if !stopped {
+			timer.Reset(interval)
+		}
+	})
+	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		stopped = true
+		timer.Stop()
+	}
 }
 
 // superviseWorker следит за живым потоком, пока сессия не закончится: раз в секунду решает,

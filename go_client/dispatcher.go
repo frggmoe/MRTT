@@ -123,7 +123,9 @@ func (w *WorkerSlot) drain() {
 		case p := <-w.PrioCh:
 			putPktBuf(p)
 		case p := <-w.SendCh:
-			w.queued.Add(-1)
+			if w.queued != nil {
+				w.queued.Add(-1)
+			}
 			putPktBuf(p)
 		default:
 			return
