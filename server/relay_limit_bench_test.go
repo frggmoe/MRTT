@@ -1,3 +1,5 @@
+//go:build relaybench
+
 package main
 
 import (
@@ -13,16 +15,19 @@ import (
 	"time"
 )
 
-// Compares ways to spread a client's downlink over relays that each let only so
-// much through and cut the rest. TCP is the kernel's: a site and a client live
-// in two network namespaces, and the packets between them pass our scheduler
-// and the modelled relays. Needs root and iperf3: MRTT_RELAY_BENCH=1.
+// Compares our way to spread packets over relays, each of which lets only so much
+// through and cuts the rest, with chunks of a fixed size. TCP is the kernel's: a
+// sender and a receiver live in two network namespaces, and the packets between
+// them pass the scheduler and the modelled relays. CI also copies this file next
+// to the client: startScheduler and openBenchTUN are the only things it takes
+// from the package. Needs root, iperf3 and the build tag relaybench.
 
 const (
 	benchSite   = "10.201.1.1"
 	benchClient = "10.201.2.2"
 	// What a relay counts for a packet beyond the inner one: DTLS, RTP and its own headers.
 	benchOverhead = 90
+	benchMTU      = 1300
 )
 
 // benchBucket is a token bucket; a zero rate lets everything through.
@@ -101,88 +106,21 @@ func (p *benchPipe) Write(b []byte) (int, error) {
 func (p *benchPipe) SetWriteDeadline(time.Time) error { return nil }
 func (p *benchPipe) Close() error                     { return nil }
 
-// benchChunks is pickDownlinkConn with another size of a large chunk.
-func benchChunks(workers []*downlinkWorker, large int) func([]byte) {
+// benchChunks sends a fixed number of packets in a row to a relay, at most 15 ms.
+func benchChunks(pipes []*benchPipe, size int) func([]byte) {
 	var index, count int
 	var started time.Time
 	return func(pkt []byte) {
 		now := time.Now()
-		if now.Sub(started) >= downlinkMaxDwellMS*time.Millisecond {
-			index, count, started = (index+1)%len(workers), 0, now
+		if count >= size || now.Sub(started) >= 15*time.Millisecond {
+			index, count, started = (index+1)%len(pipes), 0, now
 		}
-		w := workers[index]
 		count++
-		if count >= min(large, downlinkChunkSizeFor(len(pkt))) {
-			index, count, started = (index+1)%len(workers), 0, now
-		}
-		benchEnqueue(w, pkt)
-	}
-}
-
-func benchEnqueue(w *downlinkWorker, pkt []byte) {
-	out := getBuf2048()[:len(pkt)]
-	copy(out, pkt)
-	w.enqueue(out)
-}
-
-// benchBudget stays with a relay while it has a budget and then takes the one
-// with the most. Nothing ever waits: with all budgets spent it goes in chunks.
-func benchBudget(workers []*downlinkWorker, rate, depth float64) func([]byte) {
-	buckets := make([]*benchBucket, len(workers))
-	for i := range buckets {
-		buckets[i] = newBenchBucket(rate, depth)
-	}
-	chunks := benchChunks(workers, 64)
-	index := 0
-	return func(pkt []byte) {
-		cost := len(pkt) + benchOverhead
-		if !buckets[index].take(cost) {
-			for i, b := range buckets {
-				if b.fill(); b.tokens > buckets[index].tokens {
-					index = i
-				}
-			}
-			if !buckets[index].take(cost) {
-				chunks(pkt)
-				return
-			}
-		}
-		benchEnqueue(workers[index], pkt)
-	}
-}
-
-// benchPace holds packets in one queue until some relay has a budget for them.
-func benchPace(pipes []*benchPipe, rate, depth float64, done chan struct{}) func([]byte) {
-	queue := make(chan []byte, 256)
-	for _, pipe := range pipes {
-		go func() {
-			bucket := newBenchBucket(rate, depth)
-			for {
-				for !bucket.take(rawMTU + benchOverhead) {
-					time.Sleep(time.Duration(max(1e-4, (rawMTU+benchOverhead-bucket.tokens)/rate) * float64(time.Second)))
-				}
-				select {
-				case <-done:
-					return
-				case pkt := <-queue:
-					bucket.tokens += float64(rawMTU - len(pkt))
-					_, _ = pipe.Write(pkt)
-				}
-			}
-		}()
-	}
-	return func(pkt []byte) {
-		select {
-		case queue <- append([]byte(nil), pkt...):
-		default:
-		}
+		_, _ = pipes[index].Write(pkt)
 	}
 }
 
 func TestRelayLimits(t *testing.T) {
-	if os.Getenv("MRTT_RELAY_BENCH") != "1" {
-		t.Skip("MRTT_RELAY_BENCH=1, root and iperf3 needed")
-	}
 	run := func(args ...string) string {
 		out, err := exec.Command(args[0], args[1:]...).CombinedOutput()
 		if err != nil {
@@ -191,7 +129,7 @@ func TestRelayLimits(t *testing.T) {
 		return string(out)
 	}
 	open := func(space, device, address, peer string) *os.File {
-		file, err := createRawTUNFile(device)
+		file, err := openBenchTUN(device)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -200,7 +138,7 @@ func TestRelayLimits(t *testing.T) {
 		t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", space).Run() })
 		run("ip", "link", "set", device, "netns", space)
 		run("ip", "-n", space, "addr", "add", address, "dev", device)
-		run("ip", "-n", space, "link", "set", device, "mtu", fmt.Sprint(rawMTU), "up")
+		run("ip", "-n", space, "link", "set", device, "mtu", fmt.Sprint(benchMTU), "up")
 		run("ip", "-n", space, "link", "set", "lo", "up")
 		run("ip", "-n", space, "route", "add", peer, "dev", device)
 		run("ip", "netns", "exec", space, "sysctl", "-qw", "net.ipv4.tcp_no_metrics_save=1")
@@ -235,32 +173,26 @@ func TestRelayLimits(t *testing.T) {
 	measure := func(mode string, relays int, limit, depth float64, streams int, congestion string) {
 		var sent, dropped, sentUp, droppedUp atomic.Int64
 		var pipes, back []*benchPipe
-		var workers []*downlinkWorker
-		router := &rawRouter{sessions: map[string]*rawClientSessions{}}
 		for i := range relays {
 			delay := 25*time.Millisecond + time.Duration(i*7%20)*time.Millisecond
 			pipes = append(pipes, newBenchPipe(limit*kib, depth*kib, delay, client, &sent, &dropped))
 			back = append(back, newBenchPipe(limit*kib, depth*kib, delay, site, &sentUp, &droppedUp))
-			workers = append(workers, router.register(benchClient, pipes[i], "bench"))
 		}
-		done := make(chan struct{})
+		stop := func() {}
+		alive := func(int) {}
 		var handler func([]byte)
 		switch mode {
-		case "chunk64": // the server's own code
-			handler = func(pkt []byte) { benchEnqueue(router.pickDownlinkConn(benchClient, len(pkt)), pkt) }
+		case "chunk64":
+			handler = benchChunks(pipes, 64)
 		case "chunk16":
-			handler = benchChunks(workers, 16)
-		case "chunk8":
-			handler = benchChunks(workers, 8)
-		case "budget":
-			handler = benchBudget(workers, 247*kib, 16*kib)
-		case "pace":
-			handler = benchPace(pipes, 247*kib, 16*kib, done)
+			handler = benchChunks(pipes, 16)
+		case "ours":
+			handler, alive, stop = startScheduler(pipes)
 		}
 		next := 0
 		uplink := func(pkt []byte) {
 			next = (next + 1) % relays
-			workers[next].noteRx(time.Now())
+			alive(next)
 			_, _ = back[next].Write(pkt)
 		}
 		down.Store(&handler)
@@ -297,16 +229,13 @@ func TestRelayLimits(t *testing.T) {
 				loss, _, _ = strings.Cut(rest, " ")
 			}
 		}
-		fmt.Printf("BENCH %-7s | %2d relays, limit %3.0f KiB/s, depth %2.0f KiB, %s, %d TCP | %6.1f Mbit/s | cut %5.2f%% | resent %5d | ping %s ms, lost %s\n",
+		fmt.Printf("BENCH %-7s | %2d relays, limit %4.0f KiB/s, depth %2.0f KiB, %s, %d TCP | %6.1f Mbit/s | cut %5.2f%% | resent %5d | ping %s ms, lost %s\n",
 			mode, relays, limit, depth, congestion, streams, report.End.Received.Speed/1e6,
 			100*float64(dropped.Load())/float64(max(1, sent.Load())), report.End.Sent.Retransmits, average, loss)
 		down.Store(nil)
 		up.Store(nil)
 		time.Sleep(300 * time.Millisecond) // a handler may still be at its last packet
-		close(done)
-		for _, w := range workers {
-			router.unregister(benchClient, w)
-		}
+		stop()
 	}
 
 	for _, s := range []struct {
@@ -315,10 +244,10 @@ func TestRelayLimits(t *testing.T) {
 		congestion   string
 	}{
 		{9, 256, 32, "cubic"}, {9, 256, 32, "bbr"}, {9, 256, 16, "cubic"}, {9, 256, 64, "cubic"},
-		{30, 256, 32, "cubic"}, {9, 0, 0, "cubic"},
+		{9, 128, 32, "cubic"}, {9, 1024, 64, "cubic"}, {30, 256, 32, "cubic"}, {9, 0, 0, "cubic"},
 	} {
 		for _, streams := range []int{1, 6} {
-			for _, mode := range []string{"chunk64", "chunk16", "chunk8", "budget", "pace"} {
+			for _, mode := range []string{"chunk64", "chunk16", "ours"} {
 				measure(mode, s.relays, s.limit, s.depth, streams, s.congestion)
 			}
 		}

@@ -95,12 +95,13 @@ jobs:
           done
 
   relays:
-    name: Spreading over limited relays (round ${{ matrix.round }})
+    name: Spreading over limited relays (${{ matrix.side }}, round ${{ matrix.round }})
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       matrix:
+        side: [server, client]
         round: [1, 2]
     steps:
       - name: Check out source
@@ -117,5 +118,7 @@ jobs:
           sudo apt-get update -q >/dev/null && sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq iperf3 >/dev/null
           sudo modprobe tcp_bbr
           sudo sysctl -qw net.ipv4.tcp_allowed_congestion_control="cubic bbr reno"
-          go test -c -ldflags=-checklinkname=0 -o "$RUNNER_TEMP/server.test" ./server
-          sudo MRTT_RELAY_BENCH=1 "$RUNNER_TEMP/server.test" -test.run '^TestRelayLimits$' -test.count=1 -test.timeout 38m
+          dir=server
+          if [ "${{ matrix.side }}" = client ]; then dir=go_client; cp server/relay_limit_bench_test.go go_client/; fi
+          (cd $dir && go test -c -tags relaybench -ldflags=-checklinkname=0 -o "$RUNNER_TEMP/relay.test" .)
+          sudo "$RUNNER_TEMP/relay.test" -test.run '^TestRelayLimits$' -test.count=1 -test.timeout 38m

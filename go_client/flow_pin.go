@@ -148,6 +148,7 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 		}
 	}
 	if trySendWorker(f.worker, pkt) {
+		f.worker.budget.spend(now, len(pkt))
 		return udpPinned
 	}
 	// Закреплённый воркер захлебнулся — переезжаем на самый свободный.
@@ -155,6 +156,7 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 	if alt := p.leastLoaded(workers); alt != f.worker {
 		f.worker = alt
 		if trySendWorker(alt, pkt) {
+			alt.budget.spend(now, len(pkt))
 			return udpPinned
 		}
 	}

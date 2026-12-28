@@ -72,10 +72,13 @@ const (
 // трафика. Мелкие пакеты (ACK, keepalive) — быстро переключать или вовсе
 // уводить в приоритетный канал (см. prioThreshold), чтобы не накапливать
 // задержку на управляющем трафике.
+//
+// Крупные пакеты переключает раньше бюджет потока (relay_budget.go), и chunk
+// решает, только когда бюджет исчерпан у всех.
 func chunkSizeFor(pktSize int) int {
 	switch {
 	case pktSize > 1100:
-		return 64
+		return 16
 	case pktSize >= 701:
 		return 24
 	case pktSize >= 301:
@@ -94,6 +97,7 @@ type WorkerSlot struct {
 	queued *atomic.Int32 // пакеты в SendCh всех потоков, см. queueBudget; nil — без общего предела
 	// suspect — не отвечает на keepalive, хотя соседние потоки живы (liveness.go).
 	suspect atomic.Bool
+	budget  relayBudget // под Dispatcher.mu
 }
 
 // push ставит пакет в очередь данных потока.
@@ -145,16 +149,25 @@ func (w *WorkerSlot) load() int {
 	return n
 }
 
-// nextWorker — номер первого неподозрительного потока начиная с from; если
-// подозрительны все, сам from. Вызывается под d.mu.
-func (d *Dispatcher) nextWorker(from int) int {
+// nextWorker — номер потока с наибольшим бюджетом, из равных первый начиная с
+// from. Подозрительные пропускаются; если подозрительны все, сам from.
+// Вызывается под d.mu.
+func (d *Dispatcher) nextWorker(from int, now int64) int {
 	n := len(d.workers)
+	best, bestLeft := -1, int64(0)
 	for i := range n {
-		if idx := (from + i) % n; !d.workers[idx].suspect.Load() {
-			return idx
+		idx := (from + i) % n
+		if d.workers[idx].suspect.Load() {
+			continue
+		}
+		if left := d.workers[idx].budget.left(now); best < 0 || left > bestLeft {
+			best, bestLeft = idx, left
 		}
 	}
-	return from % n
+	if best < 0 {
+		return from % n
+	}
+	return best
 }
 
 type packetDevice interface {
@@ -183,6 +196,7 @@ type Dispatcher struct {
 	rrCount          int   // сколько пакетов отправлено в текущий worker в рамках текущего chunk'а
 	lastPktTime      int64 // монотонное время последнего пакета, мс
 	chunkStartTs     int64 // монотонное время начала текущего chunk'а, мс
+	overBudget       bool  // бюджет исчерпан у всех потоков, chunk начат без него
 	ReturnCh         chan []byte
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -398,6 +412,12 @@ func (d *Dispatcher) readLoop() {
 	}
 }
 
+// startChunk переходит к следующему потоку. Вызывается под d.mu.
+func (d *Dispatcher) startChunk(now int64, pktSize int) {
+	d.rrIndex, d.rrCount, d.chunkStartTs = d.nextWorker(d.rrIndex+1, now), 0, now
+	d.overBudget = !d.workers[d.rrIndex].budget.covers(now, pktSize)
+}
+
 func (d *Dispatcher) dispatchPacket(buf []byte) {
 	n := len(buf)
 	pkt := getPktBuf(n)
@@ -415,14 +435,12 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 	now := time.Since(d.started).Milliseconds() + 1
 	lastTime := d.lastPktTime
 	d.lastPktTime = now
-	if lastTime > 0 && now-lastTime > 10 {
-		// Была пауза >10мс — предыдущий chunk уже не даёт выгоды от
-		// affinity, начинаем новый со следующего worker'а.
-		d.rrIndex = d.nextWorker(d.rrIndex + 1)
-		d.rrCount = 0
-		d.chunkStartTs = now
-	} else if next := d.nextWorker(d.rrIndex); next != d.rrIndex%nw {
-		d.rrIndex, d.rrCount, d.chunkStartTs = next, 0, now
+	d.rrIndex %= nw
+	// Новый chunk: была пауза >10мс и прежний уже не даёт выгоды от affinity,
+	// relay держит его слишком долго или в бюджет потока пакет не помещается.
+	if lastTime > 0 && now-lastTime > 10 || now-d.chunkStartTs >= maxDwellMS || d.workers[d.rrIndex].suspect.Load() ||
+		!d.overBudget && !d.workers[d.rrIndex].budget.covers(now, pktSize) {
+		d.startChunk(now, pktSize)
 	}
 
 	// rawtun: мелкий UDP (игры, голос, DNS) держим на одном воркере,
@@ -445,6 +463,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		sentPrio := false
 		select {
 		case d.workers[idx].PrioCh <- pkt:
+			d.workers[idx].budget.spend(now, pktSize)
 			sentPrio = true
 		default:
 			for i := 1; i < nw; i++ {
@@ -454,6 +473,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 				}
 				select {
 				case d.workers[alt].PrioCh <- pkt:
+					d.workers[alt].budget.spend(now, pktSize)
 					sentPrio = true
 				default:
 				}
@@ -472,31 +492,19 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		// Все приоритетные каналы заняты — падаем в обычную очередь ниже.
 	}
 
-	chunk := chunkSizeFor(pktSize)
-
-	if d.chunkStartTs == 0 {
-		d.chunkStartTs = now
-	} else if now-d.chunkStartTs >= maxDwellMS {
-		// Текущий relay слишком долго держит chunk — переключаемся,
-		// не дожидаясь конца chunk'а по счётчику.
-		d.rrIndex = d.nextWorker(d.rrIndex + 1)
-		d.rrCount = 0
-		d.chunkStartTs = now
+	if d.rrCount >= chunkSizeFor(pktSize) {
+		d.startChunk(now, pktSize)
 	}
 
 	sent := false
-	idx := d.rrIndex % nw
+	idx := d.rrIndex
 
 	// Пробуем текущий worker (chunk affinity)
 	w := d.workers[idx]
 	if w.push(pkt) {
 		sent = true
 		d.rrCount++
-		if d.rrCount >= chunk {
-			d.rrIndex = d.nextWorker(idx + 1)
-			d.rrCount = 0
-			d.chunkStartTs = now
-		}
+		w.budget.spend(now, pktSize)
 	} else {
 		// Текущий worker перегружен — ищем свободный, начинаем новый chunk
 		for i := 1; i < nw; i++ {
@@ -506,6 +514,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 			}
 			if d.workers[altIdx].push(pkt) {
 				sent = true
+				d.workers[altIdx].budget.spend(now, pktSize)
 				d.rrIndex = altIdx
 				d.rrCount = 1 // первый пакет нового chunk'а уже отправлен
 				d.chunkStartTs = now
@@ -520,8 +529,7 @@ func (d *Dispatcher) dispatchPacket(buf []byte) {
 		}
 	} else {
 		// Все workers перегружены — сдвигаем указатель, пакет дропается
-		d.rrIndex = d.nextWorker(idx + 1)
-		d.rrCount = 0
+		d.startChunk(now, pktSize)
 		putPktBuf(pkt)
 		if d.tunFile != nil {
 			c := d.tunDroppedCount.Add(1)
