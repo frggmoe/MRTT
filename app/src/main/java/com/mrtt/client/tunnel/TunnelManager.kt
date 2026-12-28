@@ -2029,6 +2029,24 @@ object TunnelManager {
             params.peer.equals(PeerAddress.ensurePort(profile.peer, port), ignoreCase = true)
     }
 
+    /**
+     * [profile], каким его знает туннель, или null, если подключён другой. Тот же сервер может быть записан доменом
+     * в одном профиле и IP в другом: отдельная проверка вошла бы на него этим же устройством и отняла бы у туннеля
+     * входящий трафик.
+     */
+    internal suspend fun asConnectedProfile(profile: ConnectionProfile): ConnectionProfile? {
+        if (matchesConnectedProfile(profile)) return profile
+        val params = currentParams ?: return null
+        if (params.connectionPassword != profile.password) return null
+        val same = withContext(Dispatchers.IO) {
+            PeerAddress.sameServer(params.peer, profile.peer) { host ->
+                runCatching { java.net.InetAddress.getAllByName(host).mapNotNull { it.hostAddress }.toSet() }
+                    .getOrDefault(emptySet())
+            }
+        }
+        return if (same) profile.copy(peer = params.peer) else null
+    }
+
     fun currentConnectionMode(): String? =
         currentParams?.connectionMode?.let { SettingsStore.normalizeConnectionMode(it) }
 

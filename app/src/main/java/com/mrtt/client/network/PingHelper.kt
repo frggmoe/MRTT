@@ -31,9 +31,10 @@ object PingHelper {
         pingSlots.withPermit {
             val store = SettingsStore(context)
             val url = store.httpProbeUrl.first()
-            if (TunnelManager.matchesConnectedProfile(profile) &&
-                (TunnelManager.running.value || TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value)) {
-                return@withPermit TunnelManager.measureActiveHttp(profile, url)
+            if (TunnelManager.running.value || TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value) {
+                TunnelManager.asConnectedProfile(profile)?.let {
+                    return@withPermit TunnelManager.measureActiveHttp(it, url)
+                }
             }
             runPing(context, profile, null, url)
         }
