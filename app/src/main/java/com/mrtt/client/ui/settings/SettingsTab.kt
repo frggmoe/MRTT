@@ -106,6 +106,7 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
     var vkSignedIn by details::vkSignedIn
     var vkId by details::vkId
     var showMaxAuth by remember { mutableStateOf(false) }
+    var showAccountTransfer by remember { mutableStateOf(false) }
     val teams = provider == "vk" && !serverSelected && vkTeamsCreds
     val hasMdtt = details.hasMdtt
     val maxGroup = details.maxGroup
@@ -216,6 +217,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                 Button(enabled = enabled, onClick = { showMaxAuth = true }, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
                     Text(if (maxGroup == null) "Привязать MAX" else "Изменить привязку")
                 }
+                OutlinedButton(enabled = enabled, onClick = { showAccountTransfer = true }, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
+                    Text("Перенести / Импорт (Rawline)")
+                }
             }
         }
         if (provider == "vk" && !serverSelected) {
@@ -252,6 +256,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
                         finally { loginBusy = false }
                     }
                 }) { Text(if (loginBusy) "Вход…" else if (vkSignedIn) "Выйти из VK" else "Привязать VK") }
+                if (!vkTeamsCreds) OutlinedButton(enabled = enabled && !loginBusy, onClick = { showAccountTransfer = true }, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
+                    Text("Перенести / Импорт (Rawline)")
+                }
             }
         }
 
@@ -284,6 +291,9 @@ internal fun SettingsTab(store: SettingsStore, state: SettingsStore.TransportScr
 
     if (showMaxAuth) {
         MaxOwnerDialog(onSaved = { details.revision++ }, onClose = { showMaxAuth = false })
+    }
+    if (showAccountTransfer) {
+        AccountTransferDialog(onImported = { details.revision++ }, onDismiss = { showAccountTransfer = false })
     }
 
 }
@@ -478,6 +488,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
     val probeUrl by store.httpProbeUrl.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_HTTP_PROBE)
     var showGeo by remember { mutableStateOf(false) }
     var editProbe by remember { mutableStateOf(false) }
+    var showAccountTransfer by remember { mutableStateOf(false) }
     val palette by store.themePalette.collectAsStateWithLifecycle(initialValue = "mrtt")
     val dynamic by store.isDynamicColor.collectAsStateWithLifecycle(initialValue = false)
     val role by store.interfaceRole.collectAsStateWithLifecycle(initialValue = "admin")
@@ -499,6 +510,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
             MrttToggle("Скрывать адреса профилей", hideAddress) { scope.launch { store.saveHideProfileAddress(it) } }
             SettingsAction("Базы GeoIP и GeoSite") { showGeo = true }
             SettingsAction("Адрес HTTP-пинга", probeUrl) { editProbe = true }
+            SettingsAction("Перенос аккаунтов VK и MAX") { showAccountTransfer = true }
             MrttChoice("Интерфейс", role, listOf("admin" to "Владелец", "user" to "Участник")) {
                 scope.launch { store.saveInterfaceRole(it) }
             }
@@ -507,6 +519,7 @@ internal fun MrttQuickSettings(store: SettingsStore, themeMode: String, onThemeC
         }
     }, confirmButton = {})
     if (showGeo) GeoDatabaseDialog(onClose = { showGeo = false })
+    if (showAccountTransfer) AccountTransferDialog(onImported = {}, onDismiss = { showAccountTransfer = false })
     if (editProbe) {
         var address by remember { mutableStateOf(probeUrl) }
         val url = address.trim()
@@ -545,7 +558,7 @@ private fun SettingsAction(label: String, value: String? = null, onClick: () -> 
 }
 
 @Composable
-private fun SettingsField(value: String, onValueChange: (String) -> Unit, label: String, secret: Boolean = false) {
+internal fun SettingsField(value: String, onValueChange: (String) -> Unit, label: String, secret: Boolean = false) {
     OutlinedTextField(value, onValueChange, label = { Text(label) }, modifier = Modifier.fillMaxWidth(), singleLine = true,
         visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None)
 }

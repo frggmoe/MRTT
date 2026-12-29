@@ -298,17 +298,18 @@ func newDirectNet(ctx context.Context, mtu int) (*directNet, error) {
 	if mtu < 576 || mtu > 1500 {
 		mtu = 1280
 	}
-	n := &directNet{ctx: ctx, link: channel.New(1024, uint32(mtu), ""), flows: make(map[fetchFlow]*directFlow),
+	n := &directNet{ctx: ctx, link: channel.New(512, uint32(mtu), ""), flows: make(map[fetchFlow]*directFlow),
 		stack: stack.New(stack.Options{
 			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 		})}
 	n.dial = (&net.Dialer{}).DialContext
 	sack := tcpip.TCPSACKEnabled(true)
+	delay := tcpip.TCPDelayEnabled(false)
 	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 128 << 10, Max: 1 << 20}
 	send := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 128 << 10, Max: 1 << 20}
 	moderate := tcpip.TCPModerateReceiveBufferOption(true)
-	for _, option := range []tcpip.SettableTransportProtocolOption{&sack, &receive, &send, &moderate} {
+	for _, option := range []tcpip.SettableTransportProtocolOption{&sack, &delay, &receive, &send, &moderate} {
 		if err := n.stack.SetTransportProtocolOption(tcp.ProtocolNumber, option); err != nil {
 			n.stack.Close()
 			return nil, errors.New(err.String())
