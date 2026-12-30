@@ -14,7 +14,7 @@ const maxBindingWorkers = 100
 
 // validLinkService: what a link may name as its service. "teams" needs no account of the server.
 func validLinkService(name string) bool {
-	return name == "vk" || name == "max" || name == "teams"
+	return name == "vk" || name == "max" || name == "ok" || name == "teams"
 }
 
 // Keep the SSH flag and the existing file so upgrades preserve link defaults.

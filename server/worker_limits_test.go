@@ -23,7 +23,7 @@ func TestWorkerDefaultsUpgradeIgnoresLegacyLimits(t *testing.T) {
 			t.Fatalf("obsolete %s limit accepted", op)
 		}
 	}
-	for _, service := range []string{"vk", "max", "teams"} {
+	for _, service := range []string{"vk", "max", "ok", "teams"} {
 		if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":"`+service+`"}`)); err != nil {
 			t.Fatal(err)
 		}

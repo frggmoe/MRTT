@@ -132,7 +132,7 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 		return registry, errors.New("неверный реестр привязок TURN")
 	}
 	for provider, socket := range registry.Sockets {
-		if (provider != "vk" && provider != "max") || !filepath.IsAbs(socket) {
+		if !isValidBindingProvider(provider) || !filepath.IsAbs(socket) {
 			return registry, errors.New("неверный адаптер привязки TURN")
 		}
 	}
@@ -215,7 +215,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 		}
 		if request.CallSession != "" {
 			decoded, err := base64.RawURLEncoding.Strict().DecodeString(request.CallSession)
-			if grant.Provider != "vk" || err != nil || len(decoded) != 16 {
+			if (grant.Provider != "vk" && grant.Provider != "ok") || err != nil || len(decoded) != 16 {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -250,7 +250,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if socket == "" && (grant.Provider != "max" && grant.Provider != "vk" || accountProvider == nil) {
+		if socket == "" && (grant.Provider != "max" && grant.Provider != "vk" && grant.Provider != "ok" || accountProvider == nil) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -278,7 +278,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 				return err
 			}
 			// MAX fetches a fresh lease per group for the same conversation.
-			if grant.Provider == "vk" {
+			if grant.Provider == "vk" || grant.Provider == "ok" {
 				providerGrant.callSlot = request.CallSlot
 			}
 			if request.CallSession != "" {
@@ -386,6 +386,17 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 					stage = "call-missing"
 				}
 				w.Header().Set("MRTT-MAX-Stage", stage)
+			}
+			if grant.Provider == "ok" {
+				stage := "turn"
+				var okErr *okBindingError
+				switch {
+				case errors.As(err, &okErr):
+					stage = okErr.stage
+				case err != nil:
+					stage = "adapter"
+				}
+				w.Header().Set("MRTT-OK-Stage", stage)
 			}
 			// Error text names the refused step only; tokens never enter these errors.
 			fmt.Fprintf(os.Stderr, "%s binding failed: %v\n", strings.ToUpper(grant.Provider), err)
