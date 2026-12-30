@@ -33,6 +33,7 @@ import com.mrtt.client.PeerAddress
 import com.mrtt.client.LegacyMrttLink
 import com.mrtt.client.TurnBindings
 import com.mrtt.client.SettingsStore
+import com.mrtt.client.sharedAccess
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -50,10 +51,14 @@ fun ExportProfileSheet(
             runCatching {
                 val exportPeer = PeerAddress.ensurePort(profile.peer, serverDtlsPort)
                 val saved = TurnBindings(context).options(profile.id, exportPeer)
-                val preferred = SettingsStore(context).transportProvider(profile.id).first()
+                val settings = SettingsStore(context)
+                val preferred = settings.transportProvider(profile.id).first()
+                val own = settings.ownMethod(profile.id).first()
                 val binding = if (saved != null && preferred != null && saved.grants.any { it.provider == preferred })
                     saved.copy(selected = preferred) else saved
-                LegacyMrttLink.shareProfile(profile.copy(peer = exportPeer), binding)
+                LegacyMrttLink.shareProfile(profile.copy(peer = exportPeer,
+                    serverAccess = sharedAccess(profile.serverAccess, preferred, own)),
+                    if (own == null) binding else binding?.copy(serverSelected = false))
             }
         }
     }

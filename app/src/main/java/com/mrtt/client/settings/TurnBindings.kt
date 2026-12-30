@@ -173,7 +173,8 @@ internal class TurnBindings(context: Context) {
         settings.transportProvider(profileId).first() ?: storedOptions(profileId, peer)?.selected ?: "vk"
 
     suspend fun forProfile(profileId: String, peer: String): TurnBindingConfig? {
-        val saved = storedOptions(profileId, peer)
+        // Профиль переведён на VK Teams или свой аккаунт: сохранённая привязка ждёт, пока её не выберут снова.
+        val saved = if (settings.ownMethod(profileId).first() == null) storedOptions(profileId, peer) else null
         val provider = settings.transportProvider(profileId).first() ?: saved?.selected ?: "vk"
         if (saved?.serverSelected == true) {
             return checkNotNull(saved.grants.firstOrNull { it.provider == provider }) {
@@ -217,6 +218,7 @@ internal class TurnBindings(context: Context) {
         profiles.updateBinding(profileId, secrets.encrypt(ProfileTurnBindings(config.provider, grants,
             previous?.defaultTunnel == true, derivedProviders = derived - config.provider).encode()))
         values.edit().remove("profile:$profileId").remove(peer).apply()
+        settings.saveOwnMethod(profileId, null)
         return config
     }
 
@@ -224,6 +226,7 @@ internal class TurnBindings(context: Context) {
         val options = options(profileId, peer) ?: return false
         if (options.grants.none { it.provider == provider }) return false
         profiles.updateBinding(profileId, secrets.encrypt(options.copy(selected = provider, serverSelected = true).encode()))
+        settings.saveOwnMethod(profileId, null)
         return true
     }
 
@@ -233,17 +236,21 @@ internal class TurnBindings(context: Context) {
         val saved = if (useServer) derivedOptions(profileId, peer) ?: return false else stored ?: return true
         if (useServer) requirePeer(saved.active, peer)
         profiles.updateBinding(profileId, secrets.encrypt(saved.copy(serverSelected = useServer).encode()))
+        if (useServer) settings.saveOwnMethod(profileId, null)
         return true
     }
 
     /**
      * Сервис по умолчанию из ссылки применяется при импорте и когда сервер его сменил.
      * Первый импорт ссылки с MDTT ещё включает серверную привязку; уже настроенную не трогает.
+     * VK Teams и server_selected=false привязку не включают: аккаунт сервера профилю не нужен.
      */
     suspend fun adoptServerAccess(profileId: String) {
         val profile = profiles.getProfileOnce(profileId) ?: return
         val access = runCatching { JSONObject(profile.serverAccess) }.getOrNull() ?: return
-        access.optString("prov").takeIf { it == "vk" || it == "max" }?.let { settings.adoptServerProvider(profileId, it) }
+        val service = linkService(profile.serverAccess)
+        if (service.isNotEmpty()) settings.adoptServerProvider(profileId, service)
+        if (service == "teams" || !access.optBoolean("server_selected", true)) return
         if (access.optString("dk").isBlank() || profiles.encryptedBinding(profileId) != null) return
         val options = derivedOptions(profileId, profile.peer) ?: return
         profiles.initDerivedBinding(profile, secrets.encrypt(options.copy(serverSelected = true).encode()))

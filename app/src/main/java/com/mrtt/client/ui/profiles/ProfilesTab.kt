@@ -374,7 +374,12 @@ fun ProfilesTab(
     var pendingDeletes by remember { mutableStateOf(setOf<String>()) }
     var scannedProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
     var scannedMultipleProfiles by remember { mutableStateOf<ParsedSubscription?>(null) }
+    var pendingAccountTransferLink by remember { mutableStateOf<String?>(null) }
     val scanQr = rememberQrScanner { contents ->
+        if (com.mrtt.client.AccountTransfer.isTransferLink(contents)) {
+            pendingAccountTransferLink = contents.trim()
+            return@rememberQrScanner
+        }
         val parsed = parseMultipleConfigs(contents)
         when {
             parsed == null -> Toast.makeText(context, "Неверный формат QR-кода", Toast.LENGTH_LONG).show()
@@ -384,6 +389,11 @@ fun ProfilesTab(
     }
     LaunchedEffect(importQrText) {
         val text = importQrText ?: return@LaunchedEffect
+        if (com.mrtt.client.AccountTransfer.isTransferLink(text)) {
+            pendingAccountTransferLink = text.trim()
+            onQrHandled()
+            return@LaunchedEffect
+        }
         val parsed = parseMultipleConfigs(text)
         when {
             parsed == null -> Toast.makeText(context, "Неверный формат QR-кода", Toast.LENGTH_LONG).show()
@@ -818,7 +828,7 @@ fun ProfilesTab(
                         }
                     }
 
-                    if (!vkTeamsCreds && profile.importedBinding == null && profile.vkHashes.isBlank()) {
+                    if (!vkTeamsCreds && com.mrtt.client.linkService(profile.serverAccess) != "teams" && profile.importedBinding == null && profile.vkHashes.isBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
@@ -1036,7 +1046,7 @@ fun ProfilesTab(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                "mrtt://… — ссылка на конфиг, mrttsub://… — подписка",
+                                "mrtt://… — ссылка на конфиг, mrttsub://… — подписка, rawline://add/… — профиль из Rawline",
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.padding(12.dp).horizontalScroll(rememberScrollState()),
                                 fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
@@ -1922,16 +1932,20 @@ fun ProfilesTab(
                             val clipData = clipboard.primaryClip
                             if (clipData != null && clipData.itemCount > 0) {
                                 val text = clipData.getItemAt(0).text?.toString() ?: ""
-                                val parsed = parseMultipleConfigs(text)
-                                if (parsed != null) {
-                                    if (parsed.profiles.size == 1) {
-                                        scannedProfile = parsed.profiles.first()
-                                    } else {
-                                        scannedMultipleProfiles = parsed
-                                    }
-                                    Toast.makeText(context, "Конфигурация успешно прочитана!", Toast.LENGTH_SHORT).show()
+                                if (com.mrtt.client.AccountTransfer.isTransferLink(text)) {
+                                    pendingAccountTransferLink = text.trim()
                                 } else {
-                                    Toast.makeText(context, "В буфере обмена нет подходящей конфигурации", Toast.LENGTH_LONG).show()
+                                    val parsed = parseMultipleConfigs(text)
+                                    if (parsed != null) {
+                                        if (parsed.profiles.size == 1) {
+                                            scannedProfile = parsed.profiles.first()
+                                        } else {
+                                            scannedMultipleProfiles = parsed
+                                        }
+                                        Toast.makeText(context, "Конфигурация успешно прочитана!", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, "В буфере обмена нет подходящей конфигурации", Toast.LENGTH_LONG).show()
+                                    }
                                 }
                             } else {
                                 Toast.makeText(context, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
@@ -1997,6 +2011,14 @@ fun ProfilesTab(
             profile = profile,
             serverDtlsPort = exportDtlsPort,
             onDismissRequest = { showExportSheet = null }
+        )
+    }
+
+    pendingAccountTransferLink?.let { link ->
+        AccountTransferImportPassphraseDialog(
+            link = link,
+            onImported = {},
+            onDismiss = { pendingAccountTransferLink = null },
         )
     }
 }

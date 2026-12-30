@@ -115,8 +115,14 @@ func loadProviders(ctx context.Context, sh shell, passwords []string) ([]string,
 	return reply.Defaults, nil
 }
 
+var errTeamsOutdated = failure(409, "server_outdated", "Чтобы выбрать VK Teams, обновите MRTT на сервере")
+
 func setProvider(ctx context.Context, sh shell, password, provider string) error {
-	return serverJSON(ctx, sh, limitsCommand, map[string]any{"op": "default", "password": password, "provider": provider}, nil)
+	err := serverJSON(ctx, sh, limitsCommand, map[string]any{"op": "default", "password": password, "provider": provider}, nil)
+	if err != nil && provider == "teams" && strings.Contains(err.Error(), "invalid default service") {
+		return errTeamsOutdated
+	}
+	return err
 }
 
 // bindAccounts replaces the accounts of a config; an empty list unbinds it. Its link does not change.
@@ -245,8 +251,8 @@ func (in configInput) validate() error {
 	if in.MaxDevices != nil && (*in.MaxDevices < 0 || *in.MaxDevices > 10000) {
 		return failure(400, "bad_request", "max_devices: 0 (без лимита) или больше")
 	}
-	if in.Provider != nil && *in.Provider != "vk" && *in.Provider != "max" {
-		return failure(400, "bad_request", "provider: vk или max")
+	if in.Provider != nil && !validService(*in.Provider) {
+		return failure(400, "bad_request", "provider: vk, max или teams")
 	}
 	if in.Accounts != nil {
 		return in.Accounts.validate()

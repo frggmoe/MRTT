@@ -56,6 +56,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mrtt.client.BypassRoutes
 import com.mrtt.client.BypassShare
+import com.mrtt.client.RawTunVpnService
 import com.mrtt.client.RuDomainLists
 import com.mrtt.client.SettingsStore
 import com.mrtt.client.TunnelManager
@@ -108,8 +109,10 @@ fun ExceptionsTab() {
     var showSystemApps by remember { mutableStateOf(false) }
 
     val isWhitelist by settingsStore.isWhitelist.collectAsStateWithLifecycle(initialValue = false)
-    val savedBypass by settingsStore.bypassRoutes.collectAsStateWithLifecycle(initialValue = "")
-    val isRawTunMode = true
+    // null — настройки ещё не прочитаны: показывать и менять список рано.
+    val storedBypass by settingsStore.bypassRoutes.collectAsStateWithLifecycle<String?>(initialValue = null)
+    val savedBypass = storedBypass.orEmpty()
+    val appliedBypass by RawTunVpnService.appliedBypass.collectAsStateWithLifecycle()
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle(initialValue = false)
     // Список бывает на десятки тысяч строк, поэтому разбирается не на главном потоке.
     val parsedBypass by produceState<Pair<String, List<String>>?>(null, savedBypass) {
@@ -118,7 +121,7 @@ fun ExceptionsTab() {
         }
     }
     val bypassRules = parsedBypass?.second.orEmpty()
-    val bypassReady = parsedBypass?.first == savedBypass
+    val bypassReady = storedBypass != null && parsedBypass?.first == savedBypass
     val addressRules = remember(bypassRules) { bypassRules.count { BypassRoutes.isAddressRule(it) } }
     var showReadyLists by remember { mutableStateOf(false) }
     var newRule by remember { mutableStateOf("") }
@@ -136,7 +139,7 @@ fun ExceptionsTab() {
     var importPeek by remember { mutableStateOf<BypassShare.PeekResult?>(null) }
     var importScope by remember { mutableStateOf(BypassShare.Scope.All) }
 
-    fun persistBypass(rules: List<String>, limitNote: String? = null) {
+    fun persistBypass(rules: List<String>) {
         scope.launch {
             bypassBusy = true
             bypassHint = null
@@ -147,13 +150,7 @@ fun ExceptionsTab() {
                 val result = withContext(Dispatchers.IO) {
                     BypassRoutes.buildAllowedIps(raw, context, BypassRoutes.EDIT_DNS_WAIT_MS)
                 }
-                bypassHint = result.problems() ?: when {
-                    isRawTunMode && tunnelRunning ->
-                        "Список применится при следующем подключении"
-                    capped.isEmpty() -> null
-                    limitNote != null -> limitNote
-                    else -> null
-                }
+                bypassHint = result.problems()
             } catch (e: Exception) {
                 bypassHint = "Ошибка: ${e.message}"
             } finally {
@@ -163,8 +160,9 @@ fun ExceptionsTab() {
     }
 
     fun addBypassRule() {
-        val rule = newRule.trim()
-        if (rule.isEmpty() || bypassBusy || !bypassReady) return
+        if (bypassBusy || !bypassReady) return
+        // В том же виде, в каком список читается: иначе https://site.ru/ и site.ru — два правила.
+        val rule = BypassRoutes.parseRules(newRule).firstOrNull() ?: return
         if (bypassRules.any { it.equals(rule, ignoreCase = true) }) {
             bypassHint = "Уже в списке"
             newRule = ""
@@ -444,6 +442,14 @@ fun ExceptionsTab() {
                         )
                         GeoRuleSuggestions(newRule) { newRule = it; addBypassRule() }
 
+                        if (tunnelRunning && bypassReady) BypassRoutes.connectionNote(savedBypass, appliedBypass)?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.error,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp)
+                            )
+                        }
                         bypassHint?.let {
                             Text(
                                 it,
@@ -806,7 +812,7 @@ fun ExceptionsTab() {
                                         append(" ⚠ до ${BypassRoutes.MAX_RULES} сайтов")
                                     }
                                     if (bypassBuild?.truncated == true) {
-                                        append(" ⚠ часть IP не влезла")
+                                        append(" ⚠ список не применён")
                                     }
                                 }
                                 val summary = when (result.scope) {

@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -175,8 +176,7 @@ func parseDNSQuestion(p []byte) (q dnsQuestion, ok bool) {
 
 // encryptedDNSProbe — шифрованный DNS (DoT, DoQ, DoH3) к серверу DNS туннеля.
 func (r *dnsRules) encryptedDNSProbe(p []byte) bool {
-	servers := r.servers.Load()
-	if servers == nil || len(p) < 24 || p[0]>>4 != 4 || p[9] != 6 && p[9] != 17 {
+	if len(p) < 24 || p[0]>>4 != 4 || p[9] != 6 && p[9] != 17 {
 		return false
 	}
 	start := int(p[0]&15) * 4
@@ -187,13 +187,12 @@ func (r *dnsRules) encryptedDNSProbe(p []byte) bool {
 	if port != 853 && (port != 443 || p[9] != 17) {
 		return false
 	}
-	to := netip.AddrFrom4([4]byte(p[16:20]))
-	for _, server := range *servers {
-		if server == to {
-			return true
-		}
-	}
-	return false
+	return r.isServer(netip.AddrFrom4([4]byte(p[16:20])))
+}
+
+func (r *dnsRules) isServer(addr netip.Addr) bool {
+	servers := r.servers.Load()
+	return servers != nil && slices.Contains(*servers, addr)
 }
 
 // handleDNSRules забирает пакет, если им занялись правила. false — пакет идёт
@@ -240,6 +239,7 @@ func (d *Dispatcher) handleDNSRules(packet []byte, r *dnsRules) bool {
 			d.dispatchPacket(query)
 			return
 		}
+		tunnelDirect.learn(reply)
 		if dnsRulesMode.Load() == dnsRulesPerApp {
 			clearDNSTTL(reply)
 		}

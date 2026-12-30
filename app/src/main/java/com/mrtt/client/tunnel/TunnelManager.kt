@@ -469,7 +469,7 @@ object TunnelManager {
                 }
                 val personalMax = binding == null && provider == "max"
                 // VK Teams заменяет аккаунт VK: звонок и креды Go-клиент получает сам.
-                val teamsMode = binding == null && !personalMax && SettingsStore(appContext).vkTeamsCreds.first()
+                val teamsMode = binding == null && !personalMax && SettingsStore(appContext).teamsSelected(params.profileId)
                 val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
                 activeProviderLabel = providerLabel
                 connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
@@ -608,6 +608,7 @@ object TunnelManager {
                         rawTunSockName = TunFdBridge.newSocketName()
                         cmd.add("-tun-fd-sock")
                         cmd.add(TunFdBridge.goSockPath(rawTunSockName))
+                        cmd.add("-direct-rules") // sendDirectRules() вызывается при каждом старте
                         val httpSocket = java.io.File(appContext.cacheDir, "${rawTunSockName.takeLast(16)}.http")
                         serviceHttpSocket = httpSocket.absolutePath
                         cmd.addAll(listOf("-http-socket", httpSocket.absolutePath))
@@ -2028,6 +2029,24 @@ object TunnelManager {
             params.peer.equals(PeerAddress.ensurePort(profile.peer, port), ignoreCase = true)
     }
 
+    /**
+     * [profile], каким его знает туннель, или null, если подключён другой. Тот же сервер может быть записан доменом
+     * в одном профиле и IP в другом: отдельная проверка вошла бы на него этим же устройством и отняла бы у туннеля
+     * входящий трафик.
+     */
+    internal suspend fun asConnectedProfile(profile: ConnectionProfile): ConnectionProfile? {
+        if (matchesConnectedProfile(profile)) return profile
+        val params = currentParams ?: return null
+        if (params.connectionPassword != profile.password) return null
+        val same = withContext(Dispatchers.IO) {
+            PeerAddress.sameServer(params.peer, profile.peer) { host ->
+                runCatching { java.net.InetAddress.getAllByName(host).mapNotNull { it.hostAddress }.toSet() }
+                    .getOrDefault(emptySet())
+            }
+        }
+        return if (same) profile.copy(peer = params.peer) else null
+    }
+
     fun currentConnectionMode(): String? =
         currentParams?.connectionMode?.let { SettingsStore.normalizeConnectionMode(it) }
 
@@ -2178,6 +2197,19 @@ object TunnelManager {
         synchronized(goStdinLock) {
             val known = sentDnsRules?.takeIf { it.first === current }?.second ?: 0
             if (known != mode && writeGoCommand("DNS_RULES|$mode", current)) sentDnsRules = current to mode
+        }
+    }
+
+    /**
+     * Передаёт ядру список сайтов, которые идут мимо VPN (go_client/direct.go).
+     * Команда нужна и без списка: до неё ядро не принимает трафик.
+     */
+    internal fun sendDirectRules(context: Context) {
+        val file = BypassRoutes.directFile(context)
+        val path = if (file.isFile) file.absolutePath else ""
+        val plainDns = if (NetworkDns.strictPrivateDns(context) == null) 1 else 0
+        if (!writeGoCommand("DIRECT_RULES|$plainDns|$path")) {
+            addRawDiagLog("Список обхода не передан ядру", isError = true)
         }
     }
 

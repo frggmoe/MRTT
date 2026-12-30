@@ -9,8 +9,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
-	"github.com/pion/turn/v5"
 )
 
 const (
@@ -161,8 +159,7 @@ func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c
 // dialTURNConn открывает сокет до TURN-сервера и оборачивает его в
 // net.PacketConn, которого ждёт turn.ClientConfig.Conn.
 //
-// TCP использует штатный turn.NewSTUNConn из pion/turn (см.
-// examples/turn-client/tcp): он сам разбирает STUN/ChannelData framing поверх
+// TCP идёт через turnStreamConn: он разбирает STUN/ChannelData framing поверх
 // потока. Нужен на сетях (замечено на Ростелекоме), где UDP до TURN-relay
 // душится, а TCP проходит — сравни github.com/anton48/vk-turn-proxy-ios,
 // который к той же VK/OK TURN-инфре по умолчанию ходит через TCP.
@@ -202,7 +199,7 @@ func dialTURNConn(ctx context.Context, t turnTarget) (net.PacketConn, io.Closer,
 		if err != nil {
 			return nil, nil, fmt.Errorf("подключение TURN TCP: %w", err)
 		}
-		return turn.NewSTUNConn(c), c, nil
+		return newTURNStreamConn(c), c, nil
 	}
 	socket, err := dialPreferIPv4(ctx, "udp", t.Addr, d.DialContext)
 	if err != nil {

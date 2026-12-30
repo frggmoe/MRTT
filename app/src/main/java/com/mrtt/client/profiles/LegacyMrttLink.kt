@@ -10,6 +10,22 @@ import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.json.JSONObject
+
+/** Сервисы, которые ссылка называет в sa (prov). teams — VK Teams: аккаунт сервера ему не нужен. */
+internal val LINK_SERVICES = listOf("vk", "max", "teams")
+
+/** Сервис, который назван в ссылке профиля, или пусто. */
+internal fun linkService(access: String): String =
+    runCatching { JSONObject(access).optString("prov") }.getOrNull()?.takeIf { it in LINK_SERVICES }.orEmpty()
+
+/** Данные sa для «Поделиться»: выбранный сейчас способ, если речь о VK Teams, иначе как в исходной ссылке. */
+internal fun sharedAccess(access: String, provider: String?, ownMethod: String?): String {
+    val teams = ownMethod == "teams" && provider != "max"
+    if (teams == (linkService(access) == "teams")) return access
+    val fields = runCatching { JSONObject(access) }.getOrNull() ?: JSONObject()
+    return fields.put("prov", if (teams) "teams" else provider ?: "vk").toString()
+}
 
 internal object LegacyMrttLink {
     const val SCHEME = "mrtt://"
@@ -35,33 +51,71 @@ internal object LegacyMrttLink {
             }
             val version = fields["v"]
             require(version == "2" || version == "3")
-            val host = fields.getValue("host").removeSurrounding("[", "]")
-            val port = fields.getValue("peer").toInt()
-            val displayHost = if (':' in host) "[$host]" else host
-            val address = URI("udp://$displayHost:$port")
-            require(address.host != null && address.port in 1..65535 && address.rawUserInfo == null &&
-                address.rawPath.isNullOrEmpty() && address.rawQuery == null && address.rawFragment == null)
             val password = fields["password"].orEmpty()
-            require(password.length <= 256 &&
-                password.none { it.isISOControl() || it == '|' })
-            val binding = if (version == "3") {
-                require(password.isNotBlank())
-                fields.getValue("binding").also { require(ProfileTurnBindings.parse(it).active.peer == "$displayHost:$port") }
-            } else null
-            ConnectionProfile(
-                id = UUID.randomUUID().toString(),
-                name = fields["name"]?.takeIf { it.isNotBlank() }?.take(100) ?: "MRTT $host",
-                peer = "$displayHost:$port",
-                vkHashes = "",
-                workersPerHash = fields["workers"]?.toIntOrNull()?.coerceIn(1, 100) ?: 9,
-                listenPort = fields["client"]?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 9000,
+            profile(
+                name = fields["name"].orEmpty(),
+                server = fields.getValue("host"),
+                port = fields.getValue("peer").toInt(),
                 password = password,
-                diagKey = fields["dk"].orEmpty().take(512),
-                serverAccess = fields["sa"].orEmpty().take(2048).takeIf { runCatching { org.json.JSONObject(it) }.isSuccess }.orEmpty(),
-                importedBinding = binding,
+                workers = fields["workers"]?.toIntOrNull(),
+                client = fields["client"]?.toIntOrNull(),
+                diagKey = fields["dk"].orEmpty(),
+                access = fields["sa"].orEmpty().take(2048).takeIf { runCatching { JSONObject(it) }.isSuccess }.orEmpty(),
+                binding = if (version == "3") fields.getValue("binding") else null,
             )
         }.getOrNull()
     }
+
+    private fun profile(name: String, server: String, port: Int, password: String, workers: Int?, client: Int?,
+        diagKey: String, access: String, binding: String?): ConnectionProfile {
+        val host = server.removeSurrounding("[", "]")
+        val displayHost = if (':' in host) "[$host]" else host
+        val address = URI("udp://$displayHost:$port")
+        require(address.host != null && address.port in 1..65535 && address.rawUserInfo == null &&
+            address.rawPath.isNullOrEmpty() && address.rawQuery == null && address.rawFragment == null)
+        require(password.length <= 256 &&
+            password.none { it.isISOControl() || it == '|' })
+        if (binding != null) {
+            require(password.isNotBlank() && ProfileTurnBindings.parse(binding).active.peer == "$displayHost:$port")
+        }
+        return ConnectionProfile(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().take(100).ifBlank { "MRTT $host" },
+            peer = "$displayHost:$port",
+            vkHashes = "",
+            workersPerHash = workers?.coerceIn(1, 100) ?: 9,
+            listenPort = client?.takeIf { it in 1..65535 } ?: 9000,
+            password = password,
+            diagKey = diagKey.take(512),
+            serverAccess = access,
+            importedBinding = binding,
+        )
+    }
+
+    /** Профиль в JSON, как его хранит и передаёт Rawline: адрес и порт отдельно, сервис в provider. */
+    fun importRawlineProfile(json: JSONObject): ConnectionProfile? = runCatching {
+        fun text(key: String) = (json.opt(key) as? String).orEmpty()
+        val service = text("provider").ifEmpty { "vk" }
+        require(service in LINK_SERVICES)
+        val useServer = json.opt("use_server") as? Boolean
+        val access = text("server_access").let { source ->
+            val fields = runCatching { JSONObject(source) }.getOrNull() ?: JSONObject()
+            // Обычную ссылку без сервиса Rawline тоже называет vk: добавлять к ней нечего.
+            if (service != "vk" || fields.length() > 0) fields.put("prov", service)
+            if (useServer != null && (fields.has("server_selected") || !useServer && fields.length() > 0)) {
+                fields.put("server_selected", useServer)
+            }
+            if (fields.length() == 0) "" else fields.toString()
+        }
+        require(access.length <= 2048)
+        val binding = text("binding").takeIf(String::isNotBlank)?.let { source ->
+            val saved = ProfileTurnBindings.parse(source)
+            saved.copy(selected = if (saved.grants.any { it.provider == service }) service else saved.selected,
+                serverSelected = useServer ?: saved.serverSelected).encode()
+        }
+        profile(text("tag").ifBlank { text("name") }, text("server").trim(), json.optInt("server_port", 46000),
+            text("password"), json.optInt("workers", 9), json.optInt("client_port", 9000), text("diag_key"), access, binding)
+    }.getOrNull()
 
     fun shareProfile(name: String, password: String, binding: ProfileTurnBindings): String =
         shareProfile(ConnectionProfile("", name, binding.active.peer, "", binding.active.workers, 9000, password), binding)
@@ -82,8 +136,8 @@ internal object LegacyMrttLink {
     fun shareSubscription(name: String, links: List<Pair<String, String>>): String {
         require(links.size in 1..1000)
         val entries = org.json.JSONArray()
-        links.forEach { (label, link) -> entries.put(org.json.JSONObject().put("name", label.take(100)).put("link", link)) }
-        return (SUBSCRIPTION_SCHEME + encrypt(org.json.JSONObject().put("v", 1).put("name", name.take(100))
+        links.forEach { (label, link) -> entries.put(JSONObject().put("name", label.take(100)).put("link", link)) }
+        return (SUBSCRIPTION_SCHEME + encrypt(JSONObject().put("v", 1).put("name", name.take(100))
             .put("links", entries).toString())).also { require(it.length <= 512_000) }
     }
 
@@ -91,7 +145,7 @@ internal object LegacyMrttLink {
         val text = link.trim()
         if (!text.startsWith(SUBSCRIPTION_SCHEME, ignoreCase = true) || text.length > 512_000) return null
         return runCatching {
-            val document = org.json.JSONObject(decrypt(text.drop(SUBSCRIPTION_SCHEME.length)))
+            val document = JSONObject(decrypt(text.drop(SUBSCRIPTION_SCHEME.length)))
             require(document.getInt("v") == 1)
             val entries = document.getJSONArray("links")
             require(entries.length() in 1..1000)

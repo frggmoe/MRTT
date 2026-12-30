@@ -32,7 +32,9 @@ import (
 
 // downlinkChunkSizeFor — сколько подряд downlink-пакетов такого размера
 // уходят через один и тот же воркер/TURN-relay, прежде чем переключиться на
-// следующий. Как и в клиентском dispatcher.go (chunkSizeFor): без этого
+// следующий. Крупные пакеты переключает раньше бюджет (relay_budget.go), и
+// chunk решает, только когда бюджет исчерпан у всех.
+// Как и в клиентском dispatcher.go (chunkSizeFor): без этого
 // пакеты одного TCP-потока летят вперемешку через relay с разным latency →
 // reorder на клиенте → cwnd collapse. Размер зависит от размера пакета по
 // той же логике, что и на клиенте — крупные пакеты группируем покрупнее,
@@ -48,7 +50,7 @@ const downlinkMaxDwellMS = 15
 func downlinkChunkSizeFor(pktSize int) int {
 	switch {
 	case pktSize > 1100:
-		return 64
+		return 16
 	case pktSize >= 701:
 		return 24
 	case pktSize >= 301:
@@ -81,6 +83,7 @@ type downlinkWorker struct {
 	closed   bool
 	lastRx   atomic.Int64 // unix ms последнего пакета от клиента (данные или keepalive)
 	since    int64        // unix ms регистрации
+	budget   relayBudget  // под rawRouter.mu
 }
 
 // downlinkStaleAfter — сколько поток может молчать, прежде чем downlink
@@ -202,6 +205,7 @@ type rawClientSessions struct {
 	rrIndex      int
 	rrCount      int
 	chunkStartTs int64 // unix millis начала текущего chunk'а — для downlinkMaxDwellMS
+	overBudget   bool  // бюджет исчерпан у всех потоков, chunk начат без него
 	replaced     int   // столько первых workers заменены новыми, см. findReplaced
 	scanned      int64 // unix ms последнего findReplaced
 }
@@ -459,6 +463,27 @@ func (r *rawRouter) repeatDownlinkConn(dst string, first *downlinkWorker, attemp
 	return first
 }
 
+// nextWorker — поток для нового chunk'а: с наибольшим бюджетом, из равных
+// следующий по кругу. Молчащие пропускаем, если у клиента есть живой; если
+// молчат все (телефон спит), идём по кругу: другого пути всё равно нет.
+func (cs *rawClientSessions) nextWorker(now int64) int {
+	best, bestLeft := -1, int64(0)
+	for step := 1; step <= len(cs.workers); step++ {
+		index := (cs.rrIndex + step) % len(cs.workers)
+		if cs.skip(index, now) {
+			continue
+		}
+		if left := cs.workers[index].budget.left(now); best < 0 || left > bestLeft {
+			best, bestLeft = index, left
+		}
+	}
+	if best < 0 {
+		// Заменённые потоки клиент уже закрыл.
+		best = max(cs.replaced, (cs.rrIndex+1)%len(cs.workers))
+	}
+	return best
+}
+
 // pickDownlinkConn выбирает воркера для очередного downlink-пакета клиента
 // dst, размазывая нагрузку по всем его зарегистрированным воркерам
 // адаптивными чанками (см. downlinkChunkSizeFor) с предохранителем
@@ -475,36 +500,16 @@ func (r *rawRouter) pickDownlinkConn(dst string, pktSize int) *downlinkWorker {
 	}
 
 	now := time.Now().UnixMilli()
-	if cs.chunkStartTs == 0 {
-		cs.chunkStartTs = now
-	} else if now-cs.chunkStartTs >= downlinkMaxDwellMS {
-		cs.rrIndex = (cs.rrIndex + 1) % len(cs.workers)
-		cs.rrCount = 0
-		cs.chunkStartTs = now
-	}
-
 	cs.findReplaced(now)
-	if cs.skip(cs.rrIndex, now) {
-		// Пропускаем молчащий поток, если у клиента есть живой; если молчат
-		// все (телефон спит), шлём как раньше — другого пути всё равно нет.
-		for step := 1; step < len(cs.workers); step++ {
-			next := (cs.rrIndex + step) % len(cs.workers)
-			if !cs.skip(next, now) {
-				cs.rrIndex, cs.rrCount, cs.chunkStartTs = next, 0, now
-				break
-			}
-		}
-		if cs.rrIndex < cs.replaced { // молчат и новые: прежние потоки клиент уже закрыл
-			cs.rrIndex, cs.rrCount, cs.chunkStartTs = cs.replaced, 0, now
-		}
-	}
 	w := cs.workers[cs.rrIndex]
-	cs.rrCount++
-	if cs.rrCount >= downlinkChunkSizeFor(pktSize) {
-		cs.rrIndex = (cs.rrIndex + 1) % len(cs.workers)
-		cs.rrCount = 0
-		cs.chunkStartTs = now
+	if cs.skip(cs.rrIndex, now) || cs.rrCount >= downlinkChunkSizeFor(pktSize) ||
+		now-cs.chunkStartTs >= downlinkMaxDwellMS || !cs.overBudget && !w.budget.covers(now, pktSize) {
+		cs.rrIndex, cs.rrCount, cs.chunkStartTs = cs.nextWorker(now), 0, now
+		w = cs.workers[cs.rrIndex]
+		cs.overBudget = !w.budget.covers(now, pktSize)
 	}
+	cs.rrCount++
+	w.budget.spend(now, pktSize)
 	return w
 }
 

@@ -296,7 +296,7 @@ func main() {
 		enableBBR()
 	}
 	if noNAT {
-		natType = "настроен оператором"
+		natType.Store("настроен оператором")
 	}
 
 	if removed := cleanupExpiredPasswords(); removed > 0 {

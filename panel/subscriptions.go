@@ -80,6 +80,9 @@ func (p *panel) fragments(ctx context.Context, server managedServer, body map[st
 		Subscriptions []fragment `json:"subscriptions"`
 	}
 	if err := p.admin(ctx, server, method, "/admin/subscriptions", payload, &reply); err != nil {
+		if body["provider"] == "teams" && strings.Contains(err.Error(), "invalid transport provider") {
+			return nil, errTeamsOutdated
+		}
 		return nil, err
 	}
 	slices.SortFunc(reply.Subscriptions, func(a, b fragment) int {
@@ -173,8 +176,8 @@ func (p *panel) applyDefaults(ctx context.Context, server managedServer, sub fra
 			}
 		}
 		provider := sub.Provider
-		if len(own[provider]) == 0 {
-			if len(list[providers[i]]) != 0 {
+		if provider != "teams" && len(own[provider]) == 0 {
+			if providers[i] == "teams" || len(list[providers[i]]) != 0 {
 				provider = providers[i]
 			} else if len(list[provider]) == 0 {
 				for _, other := range []string{"vk", "max"} {
@@ -220,8 +223,8 @@ func (in *subscriptionInput) validate() error {
 	if in.Days != nil && (*in.Days < 0 || *in.Days > 365) {
 		return failure(400, "bad_request", "days: от 0 (без собственного срока) до 365")
 	}
-	if in.Provider != "vk" && in.Provider != "max" {
-		return failure(400, "bad_request", "provider: vk или max")
+	if !validService(in.Provider) {
+		return failure(400, "bad_request", "provider: vk, max или teams")
 	}
 	selected := false
 	for _, node := range in.Servers {

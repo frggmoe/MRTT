@@ -10,6 +10,10 @@ internal object RuDomainLists {
         val domains: List<String> = list.split(Regex("\\s+")).filter(String::isNotEmpty)
     }
 
+    private val allDomains: Set<String> by lazy { presets.flatMapTo(hashSetOf()) { it.domains } }
+
+    operator fun contains(rule: String): Boolean = rule in allDomains
+
     val presets: List<Preset> = listOf(
         Preset("Основные RU-сайты", "Госуслуги, банки, Яндекс, VK, MAX, Ozon, WB, Авито, операторы, доставка и СМИ", """
             gosuslugi.ru esia.gosuslugi.ru gu-st.ru mos.ru nalog.gov.ru gov.ru sfr.gov.ru fssp.gov.ru

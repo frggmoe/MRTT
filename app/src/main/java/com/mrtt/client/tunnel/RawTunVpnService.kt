@@ -18,6 +18,10 @@ class RawTunVpnService : VpnService() {
     @Volatile
     private var tunFd: ParcelFileDescriptor? = null
 
+    /** Сколько раз TUN закрывали: отзыв VPN или остановка могут прийти, пока строится новый. */
+    @Volatile
+    private var closes = 0
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -55,8 +59,9 @@ class RawTunVpnService : VpnService() {
         // Исключения через excludeRoute система принимает не все на любой прошивке:
         // при отказе строим заново с меньшим числом.
         var excludeLimit = Int.MAX_VALUE
+        val closesBefore = closes
         while (true) try {
-            return establishOnce(ip, dnsCsv, mtu, routing, excludeLimit)
+            return establishOnce(ip, dnsCsv, mtu, routing, excludeLimit, closesBefore)
         } catch (e: ExcludesRefused) {
             if (e.count <= 256) throw IllegalStateException("Android не применил маршруты обхода", e.cause)
             excludeLimit = e.count / 2
@@ -66,9 +71,11 @@ class RawTunVpnService : VpnService() {
 
     private class ExcludesRefused(val count: Int, cause: Throwable?) : Exception(cause)
 
-    private suspend fun establishOnce(ip: String, dnsCsv: String, mtu: Int, routing: String, excludeLimit: Int): ParcelFileDescriptor {
+    private suspend fun establishOnce(ip: String, dnsCsv: String, mtu: Int, routing: String, excludeLimit: Int, closesBefore: Int): ParcelFileDescriptor {
         val builder = Builder()
         var excluded = emptyList<Ipv4Cidr>()
+        var bypass = BypassRoutes.Applied(null)
+        val direct: List<String>
         runCatching {
             builder.setSession("MRTT")
             diag("Builder.setSession OK")
@@ -106,8 +113,10 @@ class RawTunVpnService : VpnService() {
 
         val routes = if (routing.isEmpty()) {
             applyAppFilters(builder)
-            val plan = localRoutes(dnsServers)
+            val (raw, plan) = localRoutes(dnsServers)
+            bypass = BypassRoutes.Applied(raw)
             excluded = plan.excluded.take(excludeLimit)
+            direct = plan.direct
             (listOf(plan.allowedIps.ifBlank { "0.0.0.0/0" }) + plan.kept).joinToString(", ")
         } else {
             require(routing.length <= 32_768) { "Недопустимый размер App routing" }
@@ -128,6 +137,7 @@ class RawTunVpnService : VpnService() {
             val plan = BypassRoutes.panelRoutes(rule, applicationContext, dnsServers)
             plan?.problems()?.let { diag("Правила маршрутов сервера применены не полностью: $it", isError = true) }
             excluded = plan?.excluded.orEmpty().take(excludeLimit)
+            direct = plan?.direct.orEmpty()
             if (plan == null) "0.0.0.0/0" else (listOf(plan.allowedIps) + plan.kept).joinToString(", ")
         }
         for (route in routes.split(',').map(String::trim)) {
@@ -164,7 +174,22 @@ class RawTunVpnService : VpnService() {
             diag("Builder.establish() returned NULL — Android denied/failed VPN interface creation", isError = true)
             error("android: VpnService.Builder.establish() failed")
         }
-        tunFd = pfd
+        val published = synchronized(this) {
+            (closes == closesBefore).also {
+                if (it) {
+                    tunFd = pfd
+                    appliedBypass.value = bypass
+                }
+            }
+        }
+        if (!published) {
+            runCatching { pfd.close() }
+            error("VPN отключён во время подключения")
+        }
+        runCatching { BypassRoutes.saveDirect(applicationContext, direct) }.onFailure {
+            BypassRoutes.directFile(applicationContext).delete()
+            diag("Список обхода для ядра не сохранён: ${it.message}", isError = true)
+        }
         runCatching { previousTun?.close() }
         diag("Raw TUN established OK: fd=${pfd.fd} ip=$ip mtu=$mtu")
         Log.i(TAG, "Raw TUN established fd=${pfd.fd} ip=$ip mtu=$mtu")
@@ -183,22 +208,22 @@ class RawTunVpnService : VpnService() {
      * маршрутов уже установленного интерфейса. Если список меняют при
      * активном Raw-туннеле, применится только при следующем подключении.
      */
-    private fun localRoutes(dnsServers: List<String>): BypassRoutes.BuildResult {
+    private fun localRoutes(dnsServers: List<String>): Pair<String, BypassRoutes.BuildResult> {
         val full = BypassRoutes.BuildResult("0.0.0.0/0", 0, emptyList(), false)
         if (FORCE_FULL_TUNNEL) {
             diag("FORCE_FULL_TUNNEL: игнорирую bypass routes — 0.0.0.0/0")
-            return full
+            return "" to full
         }
         val store = SettingsStore(applicationContext)
         val raw = runBlocking(Dispatchers.IO) { store.bypassRoutes.first() }
         diag("Bypass routes raw setting: ${if (raw.isBlank()) "(empty)" else raw.take(500)}")
-        if (raw.isBlank()) return full
+        if (raw.isBlank()) return raw to full
         val result = BypassRoutes.buildAllowedIps(raw, applicationContext, protectedIps = dnsServers)
         diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} native=${result.excluded.size} truncated=${result.truncated} pending=${result.pending} unresolved=${result.unresolved.size} ${result.unresolved.take(10)} geoErrors=${result.geoErrors}")
         if (result.truncated) {
             Log.w(TAG, "Bypass routes truncated (excludes=${result.excludeCount})")
         }
-        return result
+        return raw to result
     }
 
     private fun applyAppFilters(builder: Builder) {
@@ -245,15 +270,21 @@ class RawTunVpnService : VpnService() {
         false
     }
 
+    @Synchronized
     fun closeTun() {
+        closes++
         runCatching { tunFd?.close() }
         tunFd = null
+        appliedBypass.value = null
     }
 
     fun currentTunFd(): ParcelFileDescriptor? = tunFd
 
     companion object {
         private const val TAG = "RawTunVpnService"
+
+        /** Список обхода, с которым поднят текущий TUN; null — TUN нет. */
+        val appliedBypass = kotlinx.coroutines.flow.MutableStateFlow<BypassRoutes.Applied?>(null)
 
         @Volatile
         var instance: RawTunVpnService? = null

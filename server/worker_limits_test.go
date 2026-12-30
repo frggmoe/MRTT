@@ -23,7 +23,16 @@ func TestWorkerDefaultsUpgradeIgnoresLegacyLimits(t *testing.T) {
 			t.Fatalf("obsolete %s limit accepted", op)
 		}
 	}
-	if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":"vk"}`)); err != nil {
-		t.Fatal(err)
+	for _, service := range []string{"vk", "max", "teams"} {
+		if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":"`+service+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := manageWorkerLimits(path, strings.NewReader(`{"op":"get","passwords":["p1","p2"]}`))
+		if err != nil || strings.Join(got.(map[string]any)["defaults"].([]string), " ") != service+" max" {
+			t.Fatalf("%s is not kept: %v, %v", service, got, err)
+		}
+	}
+	if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":"other"}`)); err == nil {
+		t.Fatal("unknown service accepted")
 	}
 }

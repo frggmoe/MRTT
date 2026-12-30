@@ -133,6 +133,38 @@ class BypassRoutePlanTest {
     }
 
     @Test
+    fun ownSitesTakePlacesBeforeReadyLists() {
+        val rules = listOf("geosite:ru", "gosuslugi.ru", "my-site.example", "nic.ru", "ip.nic.ru")
+        assertEquals(listOf("my-site.example", "ip.nic.ru", "gosuslugi.ru", "nic.ru", "geosite:ru"),
+            rules.sortedBy { BypassRoutes.rulePriority(it) })
+    }
+
+    @Test
+    fun coreGetsTheWholeList() {
+        val lines = BypassRoutes.directLines(scattered + scattered.first(), listOf("*.Site.example", "a.example", "*.ru", "bad/name", "a.example"))
+        assertEquals(scattered.map { it.toString() } + listOf("*.site.example", "a.example", "*.ru"), lines)
+    }
+
+    @Test
+    fun linksBecomePlainRules() {
+        for (link in listOf("https://site.example/", "HTTP://user@site.example:8080/path?q=a:b", "https://site.example?x", "site.example/path", "site.example.")) {
+            assertEquals(link, listOf("site.example"), BypassRoutes.parseRules("site.example\n$link"))
+        }
+        assertEquals(listOf("192.0.2.0/24"), BypassRoutes.parseRules("192.0.2.0/24"))
+    }
+
+    @Test
+    fun changedListAsksToReconnect() {
+        fun note(saved: String, applied: BypassRoutes.Applied?) = BypassRoutes.connectionNote(saved, applied)
+        assertEquals(null, note("a.example", null))
+        assertEquals(null, note("a.example", BypassRoutes.Applied("a.example")))
+        assertTrue("Переподключите" in note("", BypassRoutes.Applied("a.example")).orEmpty())
+        assertTrue("Переподключите" in note("a.example", BypassRoutes.Applied("")).orEmpty())
+        assertTrue("сервер" in note("a.example", BypassRoutes.Applied(null)).orEmpty())
+        assertEquals(null, note("", BypassRoutes.Applied(null)))
+    }
+
+    @Test
     fun everyFailedSiteIsAskedAgain() {
         val hosts = List(2001) { "site$it.example" }
         val attempts = hashMapOf<String, Long>()

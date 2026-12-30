@@ -143,7 +143,7 @@ object ProfileDiagnostics {
             addAll(listOf("-password", profile.password))
             if (binding == null) {
                 val personalMax = turnBindings.providerForProfile(profile.id, peer) == "max"
-                if (!personalMax && store.vkTeamsCreds.first()) {
+                if (!personalMax && store.teamsSelected(profile.id)) {
                     addAll(listOf("-vk", SettingsStore.TEAMS_LINK_PLACEHOLDER, "-vk-auth", "teams",
                         "-teams-cache", SettingsStore.teamsCacheFile(context).absolutePath))
                 } else {

@@ -124,7 +124,9 @@ func remoteSubscriptionAdmission(ctx context.Context, password, wireDevice strin
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
-			// MRTT uses a self-signed certificate approved by the administrator.
+			// MRTT uses a self-signed certificate approved by the administrator. Its
+			// dates are left out on purpose: the fingerprint names this very certificate, and
+			// an expired one or a wrong clock must not keep subscribers out.
 			InsecureSkipVerify: true,
 			VerifyConnection: func(state tls.ConnectionState) error {
 				if len(state.PeerCertificates) == 0 {

@@ -525,7 +525,9 @@ function accountSlots(server, value) {
     return [rows,
       Object.values(value.accounts).some((ids) => ids.length > 1)
         && muted('Потоки делятся между аккаунтами. Если один не отвечает, сервер берёт следующий.'),
-      choice('Сервис по умолчанию', value.provider || 'vk', [['vk', 'VK'], ['max', 'MAX']], (provider) => { value.provider = provider; }),
+      choice('Сервис по умолчанию', value.provider || 'vk', [['vk', 'VK'], ['max', 'MAX'], ['teams', 'VK Teams']],
+        (provider) => { value.provider = provider; view.update(); }),
+      value.provider === 'teams' && muted('Подключение через VK Teams, аккаунты сервера для него не нужны.'),
       error ? failed(error) : available?.length === 0 && muted('Аккаунтов на сервере пока нет. Добавьте их во вкладке «Аккаунты».')];
   });
   get(`/servers/${server.id}/accounts`).then((reply) => { available = reply.accounts; view.update(); },
@@ -617,7 +619,7 @@ function configsSection(context) {
         const bound = form.accounts.vk.length + form.accounts.max.length > 0;
         const before = copyAccounts(config?.accounts);
         if (JSON.stringify(before) !== JSON.stringify(form.accounts) || config && bound && body.days !== undefined) body.accounts = form.accounts;
-        if (bound && form.provider !== config?.provider) body.provider = form.provider;
+        if ((bound || [form.provider, config?.provider].includes('teams')) && form.provider !== config?.provider) body.provider = form.provider;
         if (form.exit !== (config?.exit || '')) body.exit = form.exit;
         const saved = config ? await api('PATCH', `${path}/configs/${config.id}`, body) : await post(`${path}/configs`, body);
         dialog.close();

@@ -19,9 +19,11 @@ var (
 	totalBytesToClient   int64
 	activeConns          int32
 	totalConns           int64
-	natType              string = "Инициализация..."
+	natType              atomic.Value // string; пишет запуск, читают статистика и API
 	serverStartTime      time.Time
 )
+
+func init() { natType.Store("Инициализация...") }
 
 // rawDeviceTraffic — per-device счётчики трафика raw-режима, копятся в
 // памяти atomic'ами на горячем пути (каждый uplink/downlink пакет) и
@@ -117,7 +119,7 @@ func statsLoop(ctx context.Context, configDir string) {
 			uptime := time.Since(serverStartTime)
 
 			log.Printf("[СТАТ] Активных: %d | Всего: %d | NAT: %s | ↑%.2f МБ | ↓%.2f МБ",
-				active, total, natType,
+				active, total, natType.Load(),
 				float64(fromC)/1024/1024,
 				float64(toC)/1024/1024,
 			)
@@ -141,7 +143,7 @@ func statsLoop(ctx context.Context, configDir string) {
 			statsJSON, _ := json.Marshal(map[string]interface{}{
 				"active":    active,
 				"total":     total,
-				"nat":       natType,
+				"nat":       natType.Load(),
 				"uptime":    uptimeStr,
 				"down_gb":   fmt.Sprintf("%.2f", downGB),
 				"up_gb":     fmt.Sprintf("%.2f", upGB),

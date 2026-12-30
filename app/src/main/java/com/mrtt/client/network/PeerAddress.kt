@@ -44,6 +44,17 @@ object PeerAddress {
         return "${host(trimmed)}:$newPort"
     }
 
+    /**
+     * Ведут ли [first] и [second] на один сервер, даже если в одном домен, а в другом IP. [addresses] спрашивается,
+     * только когда порт один, а имена разные. Адрес без порта получает порт [first].
+     */
+    fun sameServer(first: String, second: String, addresses: (String) -> Set<String>): Boolean {
+        val port = port(first) ?: return false
+        if ((port(second) ?: port) != port) return false
+        if (host(first).equals(host(second), ignoreCase = true)) return true
+        return addresses(host(first)).any(addresses(host(second))::contains)
+    }
+
     fun httpEndpoint(peer: String, defaultPort: Int): String {
         val trimmed = peer.trim()
         val effectivePort = port(trimmed) ?: defaultPort

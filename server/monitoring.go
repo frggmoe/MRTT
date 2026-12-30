@@ -223,7 +223,7 @@ func handleAdminMonitoring(w http.ResponseWriter, r *http.Request) {
 	}{
 		monitor.sample(counters), runtime.NumCPU(), load1, memTotal, memAvailable, diskTotal, diskFree,
 		hostSeconds, int64(time.Since(processStart).Seconds()), memory.Sys - memory.HeapReleased,
-		atomic.LoadInt32(&activeConns), devices, configs, enabled, counters.tunnelIn, counters.tunnelTo, natType,
+		atomic.LoadInt32(&activeConns), devices, configs, enabled, counters.tunnelIn, counters.tunnelTo, natType.Load().(string),
 	})
 }
 

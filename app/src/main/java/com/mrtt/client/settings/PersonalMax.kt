@@ -26,6 +26,8 @@ internal class PersonalMax(context: Context) {
 
     fun group(): String? = load()?.optString("group_id")?.takeIf(String::isNotBlank)
 
+    fun exportAccount(): JSONObject? = load()
+
     suspend fun bind(account: JSONObject) = mutex.withLock {
         require(account.getString("group_id").matches(Regex("-?[0-9]{1,63}")))
         save(account)

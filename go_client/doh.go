@@ -165,6 +165,7 @@ func newDoHHTTPClient(dial dnsDialer) *http.Client {
 				cfg = cfg.Clone()
 			}
 			cfg.ServerName = serverName
+			cfg.MinVersion = tls.VersionTLS12
 			conn, err := dial(ctx, network, addr)
 			if err != nil {
 				return nil, err

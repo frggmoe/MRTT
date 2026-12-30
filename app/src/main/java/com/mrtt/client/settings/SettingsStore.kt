@@ -55,6 +55,31 @@ class SettingsStore(context: Context) {
         }
 
         private val Context.dataStore by preferencesDataStore("settings")
+
+        private fun transportProviderKey(profileId: String) = stringPreferencesKey("preferred_provider_$profileId")
+        private fun serverProviderKey(profileId: String) = stringPreferencesKey("server_provider_$profileId")
+        private fun ownMethodKey(profileId: String) = stringPreferencesKey("own_method_$profileId")
+
+        /** Выбор сервера перекрывает ручной, только когда сам сервер его сменил. */
+        internal fun adoptServerProvider(prefs: MutablePreferences, profileId: String, service: String) {
+            require(service in LINK_SERVICES)
+            if (prefs[serverProviderKey(profileId)] == service) return
+            prefs[serverProviderKey(profileId)] = service
+            prefs[transportProviderKey(profileId)] = if (service == "teams") "vk" else service
+            if (service == "teams") prefs[ownMethodKey(profileId)] = "teams" else prefs.remove(ownMethodKey(profileId))
+        }
+
+        internal fun ownMethod(prefs: Preferences, profileId: String): String? = prefs[ownMethodKey(profileId)]
+
+        /** Креды через VK Teams: выбор профиля важнее общей настройки. */
+        internal fun teamsSelected(prefs: Preferences, profileId: String): Boolean =
+            ownMethod(prefs, profileId)?.let { it == "teams" } ?: prefs[VK_TEAMS_CREDS] ?: true
+
+        internal fun setOwnMethod(prefs: MutablePreferences, profileId: String, method: String?) {
+            require(method == null || method == "teams" || method == "account")
+            if (method == null) prefs.remove(ownMethodKey(profileId)) else prefs[ownMethodKey(profileId)] = method
+        }
+
         private val PEER = stringPreferencesKey("peer")
         private val VK_HASHES = stringPreferencesKey("vk_hashes")
         private val GLOBAL_VK_HASHES = stringPreferencesKey("global_vk_hashes")
@@ -487,9 +512,8 @@ class SettingsStore(context: Context) {
         val vkWorkers: Int? = null,
         val maxWorkers: Int? = null,
         val preferredProvider: String? = null,
+        val ownMethod: String? = null,
     )
-
-    private fun transportProviderKey(profileId: String) = stringPreferencesKey("preferred_provider_$profileId")
 
     internal fun transportProvider(profileId: String): Flow<String?> = dataStore.data.map {
         it[transportProviderKey(profileId)]
@@ -500,18 +524,21 @@ class SettingsStore(context: Context) {
         dataStore.edit { it[transportProviderKey(profileId)] = provider }
     }
 
-    private fun serverProviderKey(profileId: String) = stringPreferencesKey("server_provider_$profileId")
-
-    /** Выбор сервера перекрывает ручной, только когда сам сервер его сменил. */
-    internal suspend fun adoptServerProvider(profileId: String, provider: String) {
-        require(provider == "vk" || provider == "max")
-        dataStore.edit {
-            if (it[serverProviderKey(profileId)] != provider) {
-                it[serverProviderKey(profileId)] = provider
-                it[transportProviderKey(profileId)] = provider
-            }
-        }
+    internal suspend fun adoptServerProvider(profileId: String, service: String) {
+        dataStore.edit { adoptServerProvider(it, profileId, service) }
     }
+
+    /**
+     * Способ этого профиля получать VK без аккаунта сервера: «teams» или «account». null — способ берётся
+     * из общей настройки, а серверная привязка работает как обычно.
+     */
+    internal fun ownMethod(profileId: String): Flow<String?> = dataStore.data.map { ownMethod(it, profileId) }
+
+    internal suspend fun saveOwnMethod(profileId: String, method: String?) {
+        dataStore.edit { setOwnMethod(it, profileId, method) }
+    }
+
+    internal suspend fun teamsSelected(profileId: String): Boolean = teamsSelected(dataStore.data.first(), profileId)
 
     private fun readSrtpMode(prefs: androidx.datastore.preferences.core.Preferences): String = when (prefs[SRTP_MODE]) {
         "wrap", "wrap-srtp" -> "wrap"
@@ -540,7 +567,8 @@ class SettingsStore(context: Context) {
             prefs[TURN_TRANSPORT]?.let(::normalizeTurnTransport)
                 ?: if (prefs[TURN_TCP_ENABLED] ?: false) TURN_TRANSPORT_TCP else TURN_TRANSPORT_UDP,
             prefs[WORKERS_PER_HASH] ?: 9, prefs[transportWorkersKey(profileId, "vk")],
-            prefs[transportWorkersKey(profileId, "max")], prefs[transportProviderKey(profileId)])
+            prefs[transportWorkersKey(profileId, "max")], prefs[transportProviderKey(profileId)],
+            ownMethod(prefs, profileId))
     }
     val turnHosts: Flow<String> = dataStore.data.map { it[TURN_HOSTS] ?: "" }
     val sni: Flow<String> = dataStore.data.map { it[SNI] ?: "" }
