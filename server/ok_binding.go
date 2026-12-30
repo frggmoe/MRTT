@@ -475,7 +475,7 @@ func transportCause(err error) string {
 func debugLogf(string, ...any) {}
 
 func isValidDefaultProvider(provider string) bool {
-	return isValidBindingProvider(provider)
+	return isValidBindingProvider(provider) || isMultiProvider(provider)
 }
 
 func accountProviderFor(transport string) string {

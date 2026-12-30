@@ -413,6 +413,9 @@ func main() {
 				mux.HandleFunc("/api/profile/challenge", handleAPIProfileChallenge)
 				mux.HandleFunc("/api/profile/status", handleAPIProfileStatus)
 				mux.HandleFunc("/api/profile/unbind", handleAPIProfileUnbind)
+				if turnBindingsPath != "" {
+					mux.HandleFunc("/api/profile/watch", handleAPIProfileWatch)
+				}
 				if bindingHandler != nil {
 					mux.HandleFunc("/api/turn-binding", bindingHandler)
 				}

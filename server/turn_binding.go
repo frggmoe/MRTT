@@ -91,15 +91,18 @@ type bindingRegistry struct {
 }
 
 type bindingLease struct {
-	Username      string   `json:"username"`
-	Password      string   `json:"password"`
-	URLs          []string `json:"urls"`
-	ExpiresAt     int64    `json:"expires_at"`
-	Workers       int      `json:"workers,omitempty"` // the most raw sessions the config may open
-	FairWorkers   int      `json:"fair_workers,omitempty"`
-	VKCallSlots   int      `json:"vk_call_slots,omitempty"`
-	MAXLeaseSlots int      `json:"max_lease_slots,omitempty"`
-	DNSDomain     string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
+	Username        string   `json:"username"`
+	Password        string   `json:"password"`
+	URLs            []string `json:"urls"`
+	ExpiresAt       int64    `json:"expires_at"`
+	Workers         int      `json:"workers,omitempty"` // the most raw sessions the config may open
+	FairWorkers     int      `json:"fair_workers,omitempty"`
+	VKCallSlots     int      `json:"vk_call_slots,omitempty"`
+	MAXLeaseSlots   int      `json:"max_lease_slots,omitempty"`
+	DNSDomain       string   `json:"dns_domain,omitempty"` // current MDTT domain: clients follow a change
+	Provider        string   `json:"provider,omitempty"`
+	DefaultProvider string   `json:"default_provider,omitempty"`
+	BoundProviders  []string `json:"bound_providers,omitempty"`
 }
 
 // mdttDomainFile holds the MDTT domain deploy.sh configured; a client that
@@ -140,8 +143,9 @@ func readBindingRegistry(path string) (bindingRegistry, error) {
 }
 
 var (
-	errAccountBusy  = errors.New("account is busy")
-	errInvalidLease = errors.New("unusable TURN parameters")
+	errAccountBusy         = errors.New("account is busy")
+	errInvalidLease        = errors.New("unusable TURN parameters")
+	errProviderUnavailable = errors.New("provider is unavailable")
 )
 
 const (
@@ -184,28 +188,86 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		digest := sha256.Sum256(secret)
-		grant, exists := registry.Grants[hex.EncodeToString(digest[:])]
 		now := time.Now().Unix()
-		if !exists || grant.Account == "" || grant.Peer == "" || grant.ExpiresAt <= now || !grant.passwordActive() {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(5 * time.Second))
 		var request struct {
-			Provider    string `json:"provider"`
-			Peer        string `json:"peer"`
-			CallSlot    int    `json:"call_slot,omitempty"`
-			CallSession string `json:"call_session,omitempty"`
+			Provider     string `json:"provider"`
+			Peer         string `json:"peer"`
+			AltProvider  string `json:"alt_provider,omitempty"`
+			AltGrant     string `json:"alt_grant,omitempty"`
+			Alt2Provider string `json:"alt2_provider,omitempty"`
+			Alt2Grant    string `json:"alt2_grant,omitempty"`
+			Alt3Provider string `json:"alt3_provider,omitempty"`
+			Alt3Grant    string `json:"alt3_grant,omitempty"`
+			CallSlot     int    `json:"call_slot,omitempty"`
+			CallSession  string `json:"call_session,omitempty"`
 			bindingWorkerReport
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request) != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if grant.Provider != request.Provider || grant.Peer != request.Peer {
+		lookupGrant := func(rawSecret []byte, expectedProvider string) (bindingGrant, string, bool) {
+			if len(rawSecret) != 32 {
+				return bindingGrant{}, "", false
+			}
+			digest := sha256.Sum256(rawSecret)
+			key := hex.EncodeToString(digest[:])
+			candidate, exists := registry.Grants[key]
+			if !exists || candidate.Account == "" || candidate.Peer == "" ||
+				candidate.ExpiresAt <= now || !candidate.passwordActive() ||
+				candidate.Provider != expectedProvider || candidate.Peer != request.Peer {
+				return bindingGrant{}, "", false
+			}
+			return candidate, key, true
+		}
+		primaryGrant, primaryKey, primaryOK := lookupGrant(secret, request.Provider)
+		var alternates []bindingCandidate
+		addAlternate := func(provider, rawGrant string) {
+			if rawGrant == "" || !isValidBindingProvider(provider) || provider == request.Provider {
+				return
+			}
+			altSecret, decodeErr := base64.RawURLEncoding.Strict().DecodeString(rawGrant)
+			if decodeErr != nil {
+				return
+			}
+			grant, key, found := lookupGrant(altSecret, provider)
+			if !found || primaryOK && primaryGrant.PasswordID != grant.PasswordID {
+				return
+			}
+			for _, have := range alternates {
+				if have.grant.Provider == grant.Provider ||
+					have.grant.PasswordID != grant.PasswordID {
+					return
+				}
+			}
+			alternates = append(alternates, bindingCandidate{grant: grant, key: key})
+		}
+		addAlternate(request.AltProvider, request.AltGrant)
+		addAlternate(request.Alt2Provider, request.Alt2Grant)
+		addAlternate(request.Alt3Provider, request.Alt3Grant)
+		if !primaryOK && len(alternates) == 0 {
 			w.WriteHeader(http.StatusForbidden)
 			return
+		}
+		grant, profile := primaryGrant, primaryKey
+		if !primaryOK {
+			grant, profile = alternates[0].grant, alternates[0].key
+		}
+		boundProviders := boundProvidersForPasswordID(registry, grant.PasswordID, now)
+		workerLimitsPath := filepath.Join(filepath.Dir(path), "worker-limits.json")
+		defaultProvider, err := effectiveDefaultProvider(workerLimitsPath, grant.PasswordID, boundProviders, grant.Provider)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if primaryOK && !isMultiProvider(defaultProvider) {
+			for _, alternate := range alternates {
+				if alternate.grant.Provider == defaultProvider {
+					grant, profile = alternate.grant, alternate.key
+					break
+				}
+			}
 		}
 		socket := registry.Sockets[grant.Provider]
 		if request.CallSlot < 0 || request.CallSlot >= vkCallSlots ||
@@ -213,16 +275,19 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if request.CallSession != "" {
-			decoded, err := base64.RawURLEncoding.Strict().DecodeString(request.CallSession)
-			if (grant.Provider != "vk" && grant.Provider != "ok") || err != nil || len(decoded) != 16 {
+		callSession := request.CallSession
+		if callSession != "" {
+			decoded, decodeErr := base64.RawURLEncoding.Strict().DecodeString(callSession)
+			if decodeErr != nil || len(decoded) != 16 {
 				w.WriteHeader(http.StatusBadRequest)
 				return
+			}
+			if grant.Provider != "vk" && grant.Provider != "ok" {
+				callSession = ""
 			}
 		}
 		// Configs with the same set of accounts share their worker budget.
 		account := grant.Provider + ":" + strings.Join(grant.accountList(), ",")
-		profile := hex.EncodeToString(digest[:])
 		report := request.bindingWorkerReport
 		hasReport := report.Device != "" && len(report.Device) <= 96 && report.Demand > 0 &&
 			report.Demand <= maxBindingWorkers && report.Active >= 0 && report.Active <= report.Demand
@@ -235,9 +300,12 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			if grant.Provider == "max" {
 				share = budgets.update(account, profile, report, maxBindingWorkers, time.Now())
 			}
-			writeAdminJSON(w, http.StatusOK, map[string]int{
-				"workers":      maxBindingWorkers,
-				"fair_workers": share,
+			writeAdminJSON(w, http.StatusOK, map[string]any{
+				"workers":          maxBindingWorkers,
+				"fair_workers":     share,
+				"provider":         grant.Provider,
+				"default_provider": defaultProvider,
+				"bound_providers":  boundProviders,
 			})
 			return
 		}
@@ -250,104 +318,47 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if socket == "" && (grant.Provider != "max" && grant.Provider != "vk" && grant.Provider != "ok" || accountProvider == nil) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		var lease bindingLease
-		issue := func(id string, last bool) error {
-			key := grant.Provider + ":" + id
-			accountMu.Lock()
-			if inFlight[key] >= leasesPerAccount {
-				accountMu.Unlock()
-				return errAccountBusy
-			}
-			inFlight[key]++
-			accountMu.Unlock()
-			defer func() {
-				accountMu.Lock()
-				if inFlight[key]--; inFlight[key] == 0 {
-					delete(inFlight, key)
-				}
-				accountMu.Unlock()
-			}()
-			providerGrant := grant
-			providerGrant.Account = id
-			if socket != "" {
-				lease, err = requestBindingLease(r.Context(), socket, providerGrant)
-				return err
-			}
-			// MAX fetches a fresh lease per group for the same conversation.
-			if grant.Provider == "vk" || grant.Provider == "ok" {
-				providerGrant.callSlot = request.CallSlot
-			}
-			if request.CallSession != "" {
-				providerGrant.callSession = id + ":" + profile + ":" + request.CallSession
-			}
-			ctx := r.Context()
-			if !last {
-				// The client waits 30 s in all: a silent account must leave time for the next one.
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 12*time.Second)
-				defer cancel()
-			}
-			lease, err = accountProvider.lease(ctx, providerGrant)
-			if err == nil && !validBindingLease(lease, grant) {
-				err = errInvalidLease
-			}
-			return err
-		}
-		order := cooldowns.order(grant.Provider, grant.accountList(), request.CallSlot, time.Now())
-		several := len(order) > 1
-		var refusal error
-		var waitUntil time.Time
-		for {
-			var busy []string
-			for i, id := range order {
-				err = issue(id, i == len(order)-1)
-				if err == nil {
-					cooldowns.note(grant.Provider+":"+id, false, time.Now())
-					break
-				}
+		lease, socket, err := tryBindingGrantLease(r.Context(), grant, profile, request.CallSlot,
+			callSession, registry, accountProvider, &accountMu, inFlight, &cooldowns)
+		if err != nil && primaryOK && isMultiProvider(defaultProvider) {
+			for _, alternate := range alternates {
 				if r.Context().Err() != nil {
 					break
 				}
-				if errors.Is(err, errAccountBusy) {
-					busy = append(busy, id)
+				if alternate.grant.Provider == grant.Provider ||
+					!multiProviderIncludes(defaultProvider, alternate.grant.Provider, boundProviders) {
 					continue
 				}
-				refusal = err
-				if several {
-					cooldowns.note(grant.Provider+":"+id, true, time.Now())
-					fmt.Fprintf(os.Stderr, "%s account %s issued no TURN: %v\n", strings.ToUpper(grant.Provider), id, err)
+				if request.CallSlot > 0 && alternate.grant.Provider == "max" &&
+					(registry.Sockets["max"] != "" || accountProvider == nil) {
+					continue
 				}
-			}
-			// The accounts left are taken by other requests: wait for a place.
-			if err == nil || len(busy) == 0 {
-				break
-			}
-			// Counted from here: another account may have taken long to refuse.
-			if waitUntil.IsZero() {
-				waitUntil = time.Now().Add(leaseWait)
-			}
-			order = busy
-			select {
-			case <-r.Context().Done():
-			case <-time.After(50 * time.Millisecond):
-			}
-			if r.Context().Err() != nil || time.Now().After(waitUntil) {
+				alternateCallSession := request.CallSession
+				if alternate.grant.Provider != "vk" && alternate.grant.Provider != "ok" {
+					alternateCallSession = ""
+				}
+				alternateLease, alternateSocket, alternateErr := tryBindingGrantLease(r.Context(),
+					alternate.grant, alternate.key, request.CallSlot, alternateCallSession,
+					registry, accountProvider, &accountMu, inFlight, &cooldowns)
+				if alternateErr != nil {
+					continue
+				}
+				grant, profile, lease, socket, err = alternate.grant, alternate.key,
+					alternateLease, alternateSocket, nil
+				account = grant.Provider + ":" + strings.Join(grant.accountList(), ",")
 				break
 			}
 		}
-		if errors.Is(err, errAccountBusy) && refusal == nil {
+		if errors.Is(err, errAccountBusy) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		if err != nil && refusal != nil {
-			err = refusal
+		if errors.Is(err, errProviderUnavailable) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
 		if errors.Is(err, errInvalidLease) {
-			err = nil // Reported below as the "turn" stage.
+			err = nil
 		}
 		if errors.Is(err, errMAXLogin) {
 			w.WriteHeader(http.StatusConflict)
@@ -404,7 +415,7 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		current, err := readBindingRegistry(path)
-		fresh := current.Grants[hex.EncodeToString(digest[:])]
+		fresh := current.Grants[profile]
 		// The same binding with a new term (the admin extended or shortened the
 		// config meanwhile) keeps its lease under the current term; a replaced
 		// account, peer or config, a revoked grant or a moved socket does not.
@@ -426,6 +437,14 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			}
 		}
 		lease.DNSDomain = currentMDTTDomain()
+		lease.Provider = grant.Provider
+		lease.BoundProviders = boundProvidersForPasswordID(current, fresh.PasswordID, time.Now().Unix())
+		lease.DefaultProvider, err = effectiveDefaultProvider(workerLimitsPath, fresh.PasswordID,
+			lease.BoundProviders, grant.Provider)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if socket == "" {
 			if grant.Provider == "max" {
 				lease.MAXLeaseSlots = vkCallSlots
@@ -434,6 +453,106 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			}
 		}
 		writeAdminJSON(w, http.StatusOK, lease)
+	}
+}
+
+func tryBindingGrantLease(ctx context.Context, grant bindingGrant, profile string, callSlot int,
+	callSession string, registry bindingRegistry, accountProvider *accountBindingProvider,
+	accountMu *sync.Mutex, inFlight map[string]int, cooldowns *accountCooldowns) (bindingLease, string, error) {
+	socket := registry.Sockets[grant.Provider]
+	if socket == "" && (accountProvider == nil ||
+		grant.Provider != "max" && grant.Provider != "vk" && grant.Provider != "ok") {
+		return bindingLease{}, socket, errProviderUnavailable
+	}
+	var lease bindingLease
+	issue := func(id string, last bool) error {
+		key := grant.Provider + ":" + id
+		accountMu.Lock()
+		if inFlight[key] >= leasesPerAccount {
+			accountMu.Unlock()
+			return errAccountBusy
+		}
+		inFlight[key]++
+		accountMu.Unlock()
+		defer func() {
+			accountMu.Lock()
+			if inFlight[key]--; inFlight[key] == 0 {
+				delete(inFlight, key)
+			}
+			accountMu.Unlock()
+		}()
+		providerGrant := grant
+		providerGrant.Account = id
+		var err error
+		if socket != "" {
+			lease, err = requestBindingLease(ctx, socket, providerGrant)
+		} else {
+			if grant.Provider == "vk" || grant.Provider == "ok" {
+				providerGrant.callSlot = callSlot
+			}
+			if callSession != "" {
+				providerGrant.callSession = id + ":" + profile + ":" + callSession
+			}
+			issueContext := ctx
+			if !last {
+				var cancel context.CancelFunc
+				issueContext, cancel = context.WithTimeout(ctx, 12*time.Second)
+				defer cancel()
+			}
+			lease, err = accountProvider.lease(issueContext, providerGrant)
+		}
+		if err == nil && !validBindingLease(lease, grant) {
+			return errInvalidLease
+		}
+		return err
+	}
+	order := cooldowns.order(grant.Provider, grant.accountList(), callSlot, time.Now())
+	several := len(order) > 1
+	var refusal error
+	var waitUntil time.Time
+	for {
+		var busy []string
+		var err error
+		for i, id := range order {
+			err = issue(id, i == len(order)-1)
+			if err == nil {
+				cooldowns.note(grant.Provider+":"+id, false, time.Now())
+				break
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			if errors.Is(err, errAccountBusy) {
+				busy = append(busy, id)
+				continue
+			}
+			refusal = err
+			if several {
+				cooldowns.note(grant.Provider+":"+id, true, time.Now())
+				fmt.Fprintf(os.Stderr, "%s account %s issued no TURN: %v\n",
+					strings.ToUpper(grant.Provider), id, err)
+			}
+		}
+		if err == nil || len(busy) == 0 {
+			if err != nil && refusal != nil {
+				err = refusal
+			}
+			return lease, socket, err
+		}
+		if waitUntil.IsZero() {
+			waitUntil = time.Now().Add(leaseWait)
+		}
+		order = busy
+		select {
+		case <-ctx.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
+		if ctx.Err() != nil || time.Now().After(waitUntil) {
+			if refusal != nil {
+				return lease, socket, refusal
+			}
+			return bindingLease{}, socket, errAccountBusy
+		}
 	}
 }
 

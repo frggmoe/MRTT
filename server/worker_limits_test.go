@@ -32,6 +32,22 @@ func TestWorkerDefaultsUpgradeIgnoresLegacyLimits(t *testing.T) {
 			t.Fatalf("%s is not kept: %v, %v", service, got, err)
 		}
 	}
+	for _, mode := range []string{"both", "all"} {
+		if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":"`+mode+`"}`)); err != nil {
+			t.Fatalf("multi-provider mode %s rejected: %v", mode, err)
+		}
+		got, err := manageWorkerLimits(path, strings.NewReader(`{"op":"get","passwords":["p1","p2"]}`))
+		if err != nil || strings.Join(got.(map[string]any)["defaults"].([]string), " ") != mode+" max" {
+			t.Fatalf("%s default is not kept: %v, %v", mode, got, err)
+		}
+	}
+	if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":""}`)); err != nil {
+		t.Fatalf("default reset rejected: %v", err)
+	}
+	got, err = manageWorkerLimits(path, strings.NewReader(`{"op":"get","passwords":["p1","p2"]}`))
+	if err != nil || strings.Join(got.(map[string]any)["defaults"].([]string), " ") != " max" {
+		t.Fatalf("default reset was not persisted: %v, %v", got, err)
+	}
 	if _, err := manageWorkerLimits(path, strings.NewReader(`{"op":"default","password":"p1","provider":"other"}`)); err == nil {
 		t.Fatal("unknown service accepted")
 	}

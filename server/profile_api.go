@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -184,6 +185,21 @@ func handleAPIProfileStatus(w http.ResponseWriter, r *http.Request) {
 		"active_devices":   activeCount,
 		"is_current_bound": isCurrentBound,
 		"expires_at":       effectiveExpiryLocked(entry),
+	}
+	if turnBindingsPath != "" {
+		registry, err := readBindingRegistry(turnBindingsPath)
+		if err != nil {
+			http.Error(w, `{"error":"Service unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		provider, bound, err := providerStateFor(registry,
+			filepath.Join(filepath.Dir(turnBindingsPath), "worker-limits.json"), wrapKeyID(password))
+		if err != nil {
+			http.Error(w, `{"error":"Service unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		resp["provider"] = provider
+		resp["bound_providers"] = append([]string{}, bound...)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
